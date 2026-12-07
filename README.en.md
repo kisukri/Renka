@@ -8,13 +8,13 @@
 ---
 
 In renga (連歌), one poet writes a verse, the next adds another, and it passes on from there —
-a poem no one could write alone, born from everyone's words. Renka is named after it.
+a poem no one could write alone, born from everyone's words. The name Renka is inspired by renga.
 
-Renka is a lightweight Matrix homeserver written in Go, about 13,000 lines. One executable plus one
+Renka is a lightweight Matrix homeserver written in Go, about 14,500 lines. One executable plus one
 SQLite database file, ~10–25MB idle, well suited to low-end Linux servers (x86 / ARM).
 
 It works with standard Matrix clients such as Element (the new Element X and Element Classic), FluffyChat
-and Cinny, with push notifications while the app is in the background. Federation with other servers
+and Cinny, with push notifications even when the app is closed. Federation with other servers
 (Synapse included) is supported and off by default (see below).
 
 ## How Matrix works (in brief)
@@ -39,9 +39,9 @@ anyone more power than you have.
 **4. How clients receive messages: /sync long-polling.**
 A client calls `GET /sync?since=<last token>&timeout=30000`. If something is new it returns at once;
 otherwise it hangs for up to 30 seconds. The reply carries new messages, membership changes, read
-receipts, typing, key changes and so on, plus a new token `next_batch`. This implementation numbers
-every change with **one global incrementing counter**, so a token `s123` means "you already have
-everything up to 123."
+receipts, typing, key changes and so on, plus a new token `next_batch`. Renka numbers every change
+with **one global incrementing counter**, so a token `s123` means "you already have everything up
+to 123."
 
 **5. End-to-end encryption: the server is only a postman.**
 Encryption happens on the client (Olm/Megolm). The server only stores each device's public keys
@@ -73,11 +73,11 @@ Go keeps one package per directory, so the server lives together in `internal/se
 | `main.go` | config file, command line (run / add user / change password) |
 | `server.go` | database schema, write transactions, global counter, routing table, status page |
 | `auth.go` | registration, login, devices, password hashing (PBKDF2), login rate-limiting |
-| `events.go` | event storage, renka's own send rules, redaction |
+| `events.go` | event storage, Renka's own send rules, redaction |
 | `pdu.go` | room authorization rules (room versions 10/11), signed events, event graph |
 | `rooms.go` | create/join/invite/kick/ban, send, state, history, threads, aliases, room directory |
 | `sync.go` | `/sync` long-polling, filters, encrypted device-list changes |
-| `slidingsync.go` | sliding sync (what Element X uses): room lists, sending only what changed, extensions |
+| `slidingsync.go` | Sliding Sync (what Element X uses): room lists, sending only what changed, extensions |
 | `account.go` | profile, account data, push rules, typing, read receipts |
 | `e2ee.go` | device keys, one-time keys, cross-signing, to-device messages, key backup |
 | `media.go` | file upload/download, thumbnails |
@@ -186,10 +186,10 @@ after changing it (`docker compose restart` or `sudo systemctl restart renka`).
 | `registration_token` | none | Invite code required to sign up when registration is on (8+ characters) |
 | `max_upload_mb` | `50` | Per-file limit. Keep the proxy limit (Caddy `max_size`, Nginx `client_max_body_size`) at least this big |
 | `media_quota_mb` | `1024` | Total upload size per user; admins are exempt. `0` = unlimited |
-| `remote_media_cache_mb` | `1024` | How much of other servers' files (images, voice, video) to keep locally; oldest go first. `0` = no cap |
+| `remote_media_cache_mb` | `1024` | How much of other servers' files (images, voice, video) to keep locally; oldest go first. `0` = unlimited |
 | `push` | `true` | Push notifications (see below). `false` means Renka makes no outbound requests for push |
 | `federation` | `false` | Share rooms with other servers (see below) |
-| `trusted_key_servers` | `matrix.org` | Where to verify other servers' signing keys when they don't answer themselves. Comma-separated; empty trusts only keys from the server itself |
+| `trusted_key_servers` | `matrix.org` | Where to verify other servers' signing keys when they don't answer themselves. Comma-separated; leave empty to trust only keys from the remote server itself |
 | `federation_address` | host of `public_base_url`:443 | Where other servers should connect to you |
 | `search_all_users` | `false` | Let user search list everyone. Off: only people sharing a room or in public rooms (a full ID always works) |
 | `memory_limit_mb` | `0` | Soft memory limit; on small machines Go returns memory more eagerly. `0` = none |
@@ -229,9 +229,9 @@ confirming the server is up. To chat, point a Matrix client (Element, etc.) at `
 
 ## Push notifications
 
-Phones get notified while the app is in the background. When a message arrives that the user's
+Phones get notified even when the app is closed. When a message arrives that the user's
 notification settings say should alert them, Renka tells their push gateway (Element uses
-matrix.org's), which wakes the app through Apple / Google.
+matrix.org's), which wakes the app in the background through Apple / Google.
 
 Only the event ID, room ID and unread count leave your server; the gateway and Apple / Google never
 see the message or who sent it. The app fetches the message from your server itself. The gateway
@@ -257,14 +257,14 @@ revoke admin), rooms (list, info, shut down), media (usage, delete) and server s
 With `federation = true` your users can share rooms with users of any other Matrix server:
 
 - **Join rooms elsewhere** by ID or alias (`#room:matrix.org`), and accept invites from other servers.
-- **Invite people from other servers** into your rooms; their servers can join, leave, be kicked or banned.
+- **Invite people from other servers** into your rooms; they can join, leave, or be kicked or banned.
 - **Messages, state changes, typing and read receipts** go both ways. Scrolling up in a room you
   joined fetches its older history from the other servers.
 - **End-to-end encryption** with users of other servers: device keys, one-time keys, cross-signing
   keys and to-device messages (how room keys travel) go across servers, and clients are told when
   someone's devices change. Device names are never shared with other servers.
 - **Forks are merged** with state resolution v2 when servers change things at the same time.
-  Synapse and renka reach the same state; this is tested against a real Synapse.
+  Synapse and Renka reach the same state; this is tested against a real Synapse.
 - **Missing events are fetched** after an outage, and delivery to unreachable servers is retried with
   backoff (up to six hours), without losing anything across restarts.
 - **Every event is checked**: its signature (keys fetched from its server, or from the notary in
@@ -274,8 +274,8 @@ With `federation = true` your users can share rooms with users of any other Matr
 - **Images, voice and video**: other servers' files are fetched the first time someone opens them and
   kept locally (up to `remote_media_cache_mb`). Ours are served to other servers too (Matrix 1.11
   authenticated media, with the legacy path for older servers).
-- **Privacy**: servers only see rooms they have users in. Messages from before they joined are served
-  redacted when the room's history is members-only. Server ACLs (`m.room.server_acl`) are honoured.
+- **Privacy**: other servers only see rooms they have users in. Messages from before their users joined
+  are served redacted when the room's history is members-only. Server ACLs (`m.room.server_acl`) are honoured.
 - **Limits**: rooms whose state is larger than 20,000 events (or 32 MB) are too big to join.
 
 Rooms created with `"m.federate": false`, and rooms from before you turned federation on, stay local.
@@ -310,8 +310,8 @@ python test/edge_test.py              # ~100 edge-case / abuse / regression chec
 ```
 
 `internal/server/testdata/synapse_vectors.json.gz` holds cases generated by Synapse's own code
-(`test/synapse_vectors.py`); `go test` checks renka's auth rules, redaction, hashes, signatures
-and event IDs give the same results. `test/check_pdus.py` has Synapse verify events signed by renka.
+(`test/synapse_vectors.py`); `go test` checks Renka's auth rules, redaction, hashes, signatures
+and event IDs give the same results. `test/check_pdus.py` has Synapse verify events signed by Renka.
 `internal/server/testdata/stateres_vectors.json.gz` (`test/stateres_vectors.py`) holds forked rooms resolved by
 Synapse. `TestSynapseInterop` shares rooms with a real Synapse in both directions; see
 `test/synapse_interop.md` to run it.
@@ -331,7 +331,7 @@ git tag v1.1.0 && git push origin v1.1.0
 
 Registration (optional token), login, multiple devices, password change · create rooms (DM / group
 / public), invite, join, leave, kick, ban · send, edit, reactions, redaction · threads · history
-pagination, jump to an event · **sliding sync** for Element X (room lists, subscriptions, to-device /
+pagination, jump to an event · **Sliding Sync** for Element X (room lists, subscriptions, to-device /
 E2EE / receipts / typing / account data extensions) · the old `r0` API paths · read receipts, unread counts, typing · room aliases, public room
 directory, user search · avatar & display name · end-to-end encryption (key upload/query/claim,
 cross-signing, to-device messages, key backup) · file & image upload, thumbnails · push rules and
