@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"maps"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -75,10 +77,11 @@ func (s *Server) hCreateRoom(w http.ResponseWriter, r *http.Request, sess *Sessi
 	}
 	ver := req.RoomVersion
 	if ver == "" {
-		ver = defaultRoomVersion
+		ver = s.cfg.DefaultRoomVersion
 	}
-	if ver != "10" && ver != "11" {
-		return nil, errf(400, "M_UNSUPPORTED_ROOM_VERSION", "supported room versions: 10, 11")
+	rules, ok := rulesFor(ver)
+	if !ok {
+		return nil, errf(400, "M_UNSUPPORTED_ROOM_VERSION", "supported room versions: %s", strings.Join(supportedRoomVersions, ", "))
 	}
 	preset := req.Preset
 	if preset == "" {
@@ -97,10 +100,35 @@ func (s *Server) hCreateRoom(w http.ResponseWriter, r *http.Request, sess *Sessi
 		}
 		alias = "#" + req.AliasName + ":" + s.cfg.ServerName
 	}
-	// same check as Synapse: don't lock the creator out mid-creation
+	creators := map[string]bool{}
+	if rules.creatorPower {
+		creators[sess.UserID] = true
+		if v, ok := req.CreationContent["additional_creators"]; ok {
+			if !validCreators(v) {
+				return nil, errInvalidParam("creation_content.additional_creators must be an array of user IDs")
+			}
+			for _, u := range v.([]any) {
+				creators[u.(string)] = true
+			}
+		}
+		if preset == "trusted_private_chat" {
+			for _, u := range req.Invite {
+				if !isUserID(u) {
+					return nil, errInvalidParam("invalid user ID " + u)
+				}
+				creators[u] = true
+			}
+		}
+	}
 	if users, ok := req.PLOverride["users"]; ok {
 		m, isMap := users.(map[string]any)
-		if _, has := m[sess.UserID]; !isMap || !has {
+		for u := range creators {
+			if _, has := m[u]; has {
+				return nil, errInvalidParam("power_level_content_override.users can't include the creator " + u)
+			}
+		}
+		// same check as Synapse: don't lock the creator out mid-creation
+		if _, has := m[sess.UserID]; !isMap || !has && !rules.creatorPower {
 			return nil, errInvalidParam("power_level_content_override.users must include " + sess.UserID)
 		}
 	}
@@ -116,8 +144,20 @@ func (s *Server) hCreateRoom(w http.ResponseWriter, r *http.Request, sess *Sessi
 			remoteInvites = append(remoteInvites, u)
 		}
 	}
-	roomID := "!" + randString(18) + ":" + s.cfg.ServerName
 	me := sess.UserID
+	cc := map[string]any{}
+	for k, v := range req.CreationContent {
+		cc[k] = v
+	}
+	cc["room_version"] = ver
+	if !rules.implicitCreator {
+		cc["creator"] = me
+	}
+	delete(creators, me)
+	if len(creators) > 0 {
+		cc["additional_creators"] = slices.Sorted(maps.Keys(creators))
+	}
+	var roomID string
 
 	err := s.write(func(tx *sql.Tx) error {
 		if alias != "" {
@@ -135,6 +175,11 @@ func (s *Server) hCreateRoom(w http.ResponseWriter, r *http.Request, sess *Sessi
 		if v, set := req.CreationContent["m.federate"]; s.cfg.Federation && (!set || v == true) {
 			fed = 1
 		}
+		create, err := s.newCreateEvent(tx, rules, me, cc, fed == 1)
+		if err != nil {
+			return err
+		}
+		roomID = create.RoomID
 		if _, err := tx.Exec("INSERT INTO rooms (room_id, version, creator, published, created_ts, federated) VALUES (?,?,?,?,?,?)",
 			roomID, ver, me, pub, nowMS(), fed); err != nil {
 			return err
@@ -142,24 +187,19 @@ func (s *Server) hCreateRoom(w http.ResponseWriter, r *http.Request, sess *Sessi
 		store := func(typ string, key string, content any) error {
 			return s.storeEvent(tx, s.newEvent(roomID, me, typ, sp(key), content))
 		}
-		cc := map[string]any{}
-		for k, v := range req.CreationContent {
-			cc[k] = v
-		}
-		cc["room_version"] = ver
-		if ver == "10" {
-			cc["creator"] = me
-		}
-		if err := store("m.room.create", "", cc); err != nil {
+		if err := s.storeEvent(tx, create); err != nil {
 			return err
 		}
 		if err := store("m.room.member", me, s.memberContent(tx, me, "join", nil)); err != nil {
 			return err
 		}
-		users := map[string]any{me: 100}
-		if preset == "trusted_private_chat" {
-			for _, u := range req.Invite {
-				users[u] = 100
+		users, tombstone := map[string]any{}, 150 // only creators, who need no level
+		if !rules.creatorPower {
+			users[me], tombstone = 100, 100
+			if preset == "trusted_private_chat" {
+				for _, u := range req.Invite {
+					users[u] = 100
+				}
 			}
 		}
 		pl := map[string]any{
@@ -167,7 +207,7 @@ func (s *Server) hCreateRoom(w http.ResponseWriter, r *http.Request, sess *Sessi
 			"ban": 50, "kick": 50, "redact": 50, "invite": 0,
 			"events": map[string]any{
 				"m.room.name": 50, "m.room.power_levels": 100, "m.room.history_visibility": 100,
-				"m.room.canonical_alias": 50, "m.room.avatar": 50, "m.room.tombstone": 100,
+				"m.room.canonical_alias": 50, "m.room.avatar": 50, "m.room.tombstone": tombstone,
 				"m.room.server_acl": 100, "m.room.encryption": 100, "m.room.topic": 50, "m.room.pinned_events": 50,
 			},
 			"notifications": map[string]any{"room": 50},
@@ -254,6 +294,29 @@ func (s *Server) hCreateRoom(w http.ResponseWriter, r *http.Request, sess *Sessi
 		resp["room_alias"] = alias
 	}
 	return resp, nil
+}
+
+// newCreateEvent prepares a room's create event and picks the room ID, which
+// v12 makes from the event: storing the event gives it the same ID again.
+func (s *Server) newCreateEvent(tx *sql.Tx, rules roomRules, creator string, content map[string]any, federated bool) (*Event, error) {
+	ev := s.newEvent("!"+randString(18)+":"+s.cfg.ServerName, creator, "m.room.create", sp(""), content)
+	ev.OriginTS = nowMS()
+	if !rules.hashRoomID {
+		return ev, nil
+	}
+	if !federated {
+		ev.EventID = "$" + randString(43)
+		ev.RoomID = roomIDOf(ev.EventID)
+		return ev, nil
+	}
+	for ; ; ev.OriginTS++ { // the same room made twice in a millisecond
+		if _, err := s.buildPDU(tx, rules, ev, nil, nil, 1); err != nil {
+			return nil, err
+		}
+		if _, taken := getRoomInfo(tx, ev.RoomID); !taken {
+			return ev, nil
+		}
+	}
 }
 
 func validAliasName(n string) bool {
@@ -398,11 +461,13 @@ func (s *Server) hJoin(w http.ResponseWriter, r *http.Request, sess *Session) (a
 		if err := s.joinRemote(r.Context(), sess.UserID, roomID, servers); err != nil {
 			return nil, err
 		}
+		s.joinedUpgraded(roomID, sess.UserID)
 		return map[string]any{"room_id": roomID}, nil
 	}
 	if err := s.setMembership(sess, roomID, sess.UserID, "join", req.Reason); err != nil {
 		return nil, err
 	}
+	s.joinedUpgraded(roomID, sess.UserID)
 	return map[string]any{"room_id": roomID}, nil
 }
 
@@ -415,8 +480,18 @@ func (s *Server) needsRemoteJoin(roomID string) bool {
 	if !known {
 		return !s.isLocal(roomID)
 	}
-	return ri.federated && !s.localMemberIn(roomID) && (!s.isLocal(roomID) || len(s.roomServers(s.db, roomID)) > 0 ||
+	return ri.federated && !s.localMemberIn(roomID) && (!s.madeHere(roomID) || len(s.roomServers(s.db, roomID)) > 0 ||
 		s.hasRemoteInvite(roomID))
+}
+
+// madeHere: one of our users created the room. v12 room IDs don't say.
+func (s *Server) madeHere(roomID string) bool {
+	if createIDOf(roomID) == "" {
+		return s.isLocal(roomID)
+	}
+	var creator string
+	s.db.QueryRow("SELECT creator FROM rooms WHERE room_id = ?", roomID).Scan(&creator)
+	return s.isLocal(creator)
 }
 
 func (s *Server) hasRemoteInvite(roomID string) bool {
@@ -476,6 +551,10 @@ func (s *Server) hUnban(w http.ResponseWriter, r *http.Request, sess *Session) (
 	return map[string]any{}, s.setMembership(sess, r.PathValue("roomId"), req.UserID, "leave", req.Reason)
 }
 
+// txnKey names a transaction. IDs are per endpoint, so the same ID in another
+// room (a bot counting from 1) is a different transaction.
+func txnKey(parts ...string) string { return strings.Join(parts, "\n") }
+
 // checkTxn returns the event ID previously stored for this transaction, if any.
 func checkTxn(tx *sql.Tx, sess *Session, txnID string) string {
 	var id string
@@ -491,7 +570,8 @@ func saveTxn(tx *sql.Tx, sess *Session, txnID, eventID string) error {
 }
 
 func (s *Server) hSend(w http.ResponseWriter, r *http.Request, sess *Session) (any, error) {
-	roomID, typ, txn := r.PathValue("roomId"), r.PathValue("type"), "ev:"+r.PathValue("txnId")
+	roomID, typ := r.PathValue("roomId"), r.PathValue("type")
+	txn := txnKey("send", roomID, typ, r.PathValue("txnId"))
 	var content map[string]any
 	if err := readJSON(r, &content); err != nil {
 		return nil, err
@@ -529,7 +609,7 @@ func (s *Server) hRedact(w http.ResponseWriter, r *http.Request, sess *Session) 
 	if err := readJSON(r, &content); err != nil {
 		return nil, err
 	}
-	txn := "ev:" + r.PathValue("txnId")
+	txn := txnKey("redact", r.PathValue("roomId"), r.PathValue("eventId"), r.PathValue("txnId"))
 	var eventID string
 	err := s.write(func(tx *sql.Tx) error {
 		if eventID = checkTxn(tx, sess, txn); eventID != "" {
@@ -625,18 +705,115 @@ func stateEventAt(q querier, roomID, typ, key string, max int64) (*Event, error)
 	return e, err
 }
 
+// roomStateView is the state a user may read: the current state, or for
+// former members the state when they left.
+type roomStateView struct {
+	q      querier
+	roomID string
+	max    int64
+	former bool
+	left   stateMap // federated rooms: state at their leave
+}
+
+// stateView: max is what visibleUntil returned.
+func (s *Server) stateView(q querier, roomID, userID string, max int64) (*roomStateView, error) {
+	v := &roomStateView{q: q, roomID: roomID, max: max}
+	st, former := leftAt(q, roomID, userID)
+	if !former || st != max {
+		return v, nil
+	}
+	v.former = true
+	var g sql.NullInt64
+	err := q.QueryRow("SELECT state_group FROM events WHERE stream = ? AND room_id = ?", st, roomID).Scan(&g)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if g.Valid {
+		v.left, err = loadStateGroup(q, g.Int64)
+		return v, err
+	}
+	return v, nil
+}
+
+func (v *roomStateView) get(typ, key string) (*Event, error) {
+	if !v.former {
+		return getStateEvent(v.q, v.roomID, typ, key)
+	}
+	if v.left != nil {
+		id, ok := v.left[stateTuple{typ, key}]
+		if !ok {
+			return nil, nil
+		}
+		return getEvent(v.q, id)
+	}
+	return stateEventAt(v.q, v.roomID, typ, key, v.max)
+}
+
+func (v *roomStateView) members() ([]*Event, error) {
+	if !v.former {
+		return queryEvents(v.q, "SELECT "+prefixCols("e")+` FROM room_state s JOIN events e ON e.event_id = s.event_id
+			WHERE s.room_id = ? AND s.type = 'm.room.member'`, v.roomID)
+	}
+	if v.left != nil {
+		var out []*Event
+		for k, id := range v.left {
+			if k.typ != "m.room.member" {
+				continue
+			}
+			e, err := getEvent(v.q, id)
+			if err != nil {
+				return nil, err
+			}
+			if e != nil {
+				out = append(out, e)
+			}
+		}
+		return out, nil
+	}
+	// latest member event per user up to max
+	return queryEvents(v.q, "SELECT "+evCols+` FROM (
+		SELECT *, ROW_NUMBER() OVER (PARTITION BY state_key ORDER BY stream DESC) AS rn
+		FROM events WHERE room_id = ? AND hidden = 0 AND type = 'm.room.member' AND state_key IS NOT NULL AND stream <= ?)
+		WHERE rn = 1`, v.roomID, v.max)
+}
+
+// timelineEvent returns an event clients may see: not rejected or soft-failed,
+// and not just known for auth checks.
+func timelineEvent(q querier, id string) (*Event, error) {
+	e, err := scanEvent(q.QueryRow("SELECT "+evCols+" FROM events WHERE event_id = ? AND hidden = 0", id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return e, err
+}
+
+// leftAt is where a former member's view of the room ends: when they first
+// left after their last join. What came later (being banned, say) doesn't count.
+func leftAt(q querier, roomID, userID string) (int64, bool) {
+	m, st := getMembership(q, roomID, userID)
+	if m != "leave" && m != "ban" {
+		return 0, false
+	}
+	const member = `FROM events WHERE room_id = ? AND hidden = 0 AND type = 'm.room.member' AND state_key = ?`
+	var joined, left sql.NullInt64
+	q.QueryRow("SELECT MAX(stream) "+member+" AND json_extract(content, '$.membership') = 'join'", roomID, userID).Scan(&joined)
+	if !joined.Valid {
+		return 0, false // never was one
+	}
+	q.QueryRow("SELECT MIN(stream) "+member+" AND stream > ?", roomID, userID, joined.Int64).Scan(&left)
+	if left.Valid {
+		return min(st, left.Int64), true
+	}
+	return st, true
+}
+
 // visibleUntil: how far the user may read (former members: until they left).
 func (s *Server) visibleUntil(q querier, roomID, userID string) (int64, error) {
-	m, st := getMembership(q, roomID, userID)
-	switch m {
-	case "join":
+	if m, _ := getMembership(q, roomID, userID); m == "join" {
 		return s.committed.Load(), nil
-	case "leave", "ban":
-		var x int
-		if q.QueryRow(`SELECT 1 FROM events WHERE room_id = ? AND hidden = 0 AND type = 'm.room.member' AND state_key = ?
-			AND json_extract(content, '$.membership') = 'join' LIMIT 1`, roomID, userID).Scan(&x) == nil {
-			return st, nil
-		}
+	}
+	if st, ok := leftAt(q, roomID, userID); ok {
+		return st, nil
 	}
 	if stateString(q, roomID, "m.room.history_visibility", "", "history_visibility") == "world_readable" {
 		return s.committed.Load(), nil
@@ -669,7 +846,11 @@ func (s *Server) hGetState(w http.ResponseWriter, r *http.Request, sess *Session
 	if err != nil {
 		return nil, err
 	}
-	ev, err := stateEventAt(s.db, roomID, r.PathValue("type"), r.PathValue("stateKey"), max)
+	view, err := s.stateView(s.db, roomID, sess.UserID, max)
+	if err != nil {
+		return nil, err
+	}
+	ev, err := view.get(r.PathValue("type"), r.PathValue("stateKey"))
 	if err != nil {
 		return nil, err
 	}
@@ -688,14 +869,22 @@ func (s *Server) hGetEvent(w http.ResponseWriter, r *http.Request, sess *Session
 	if err != nil {
 		return nil, err
 	}
-	ev, err := getEvent(s.db, r.PathValue("eventId"))
+	ev, err := timelineEvent(s.db, r.PathValue("eventId"))
+	if err == nil && ev == nil {
+		// state from before our server joined isn't in the timeline
+		evs, qerr := queryEvents(s.db, "SELECT "+prefixCols("e")+` FROM events e JOIN room_state s ON s.event_id = e.event_id
+			WHERE e.event_id = ? AND s.room_id = ?`, r.PathValue("eventId"), roomID)
+		if err = qerr; len(evs) > 0 {
+			ev = evs[0]
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
 	if ev == nil || ev.RoomID != roomID || ev.Stream > max {
 		return nil, errNotFound("event not found")
 	}
-	s.bundle([]*Event{ev}, sess.UserID)
+	s.bundle([]*Event{ev}, sess.UserID, max)
 	return ev.clientJSON(sess.UserID, sess.DeviceID, true), nil
 }
 
@@ -703,12 +892,16 @@ func (s *Server) hGetEvent(w http.ResponseWriter, r *http.Request, sess *Session
 func (s *Server) memberStateFor(roomID string, evs []*Event, sess *Session, max int64) []any {
 	seen := map[string]bool{}
 	var out []*Event
+	view, err := s.stateView(s.db, roomID, sess.UserID, max)
+	if err != nil {
+		return []any{}
+	}
 	for _, e := range evs {
 		if seen[e.Sender] {
 			continue
 		}
 		seen[e.Sender] = true
-		if m, _ := stateEventAt(s.db, roomID, "m.room.member", e.Sender, max); m != nil {
+		if m, _ := view.get("m.room.member", e.Sender); m != nil {
 			out = append(out, m)
 		}
 	}
@@ -753,18 +946,24 @@ func (s *Server) hMessages(w http.ResponseWriter, r *http.Request, sess *Session
 		}
 		evs, err = page()
 		// out of history: backfill from another server
+		more := false // a short page isn't the end if there was more to fetch
 		if err == nil && len(evs) < limit && to == math.MinInt64 {
 			if m, _ := getMembership(s.db, roomID, sess.UserID); m == "join" {
 				ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-				fetched := s.backfill(ctx, roomID, limit-len(evs))
-				cancel()
-				if fetched {
+				for try := 0; try < 3 && err == nil && len(evs) < limit; try++ {
+					if !s.backfill(ctx, roomID, limit-len(evs)) {
+						break
+					}
+					more = true
 					evs, err = page()
 				}
+				cancel()
 			}
 		}
-		if len(evs) == limit {
+		if len(evs) > 0 && (more || len(evs) == limit) {
 			resp["end"] = tok(evs[len(evs)-1].Stream - 1)
+		} else if more {
+			resp["end"] = tok(upper)
 		}
 	} else {
 		upper := max
@@ -780,7 +979,7 @@ func (s *Server) hMessages(w http.ResponseWriter, r *http.Request, sess *Session
 	if err != nil {
 		return nil, err
 	}
-	s.bundle(evs, sess.UserID)
+	s.bundle(evs, sess.UserID, max)
 	resp["chunk"] = renderEvents(evs, sess.UserID, sess.DeviceID, true)
 	resp["state"] = s.memberStateFor(roomID, evs, sess, max)
 	return resp, nil
@@ -799,7 +998,7 @@ func (s *Server) hContext(w http.ResponseWriter, r *http.Request, sess *Session)
 	if err != nil {
 		return nil, err
 	}
-	ev, err := getEvent(s.db, r.PathValue("eventId"))
+	ev, err := timelineEvent(s.db, r.PathValue("eventId"))
 	if err != nil {
 		return nil, err
 	}
@@ -829,7 +1028,7 @@ func (s *Server) hContext(w http.ResponseWriter, r *http.Request, sess *Session)
 		end = after[len(after)-1].Stream
 	}
 	all := append(append([]*Event{ev}, before...), after...)
-	s.bundle(all, sess.UserID)
+	s.bundle(all, sess.UserID, max)
 	return map[string]any{
 		"event":         ev.clientJSON(sess.UserID, sess.DeviceID, true),
 		"events_before": renderEvents(before, sess.UserID, sess.DeviceID, true),
@@ -846,11 +1045,11 @@ func (s *Server) hMembers(w http.ResponseWriter, r *http.Request, sess *Session)
 		return nil, err
 	}
 	q := r.URL.Query()
-	// latest member event per user up to max (= current state for members)
-	evs, err := queryEvents(s.db, "SELECT "+evCols+` FROM (
-		SELECT *, ROW_NUMBER() OVER (PARTITION BY state_key ORDER BY stream DESC) AS rn
-		FROM events WHERE room_id = ? AND hidden = 0 AND type = 'm.room.member' AND state_key IS NOT NULL AND stream <= ?)
-		WHERE rn = 1`, roomID, max)
+	view, err := s.stateView(s.db, roomID, sess.UserID, max)
+	if err != nil {
+		return nil, err
+	}
+	evs, err := view.members()
 	if err != nil {
 		return nil, err
 	}
@@ -903,25 +1102,42 @@ func (s *Server) hJoinedMembers(w http.ResponseWriter, r *http.Request, sess *Se
 
 // ---- relations & threads ----
 
-// bundle adds unsigned["m.relations"] thread summaries to thread roots.
-func (s *Server) bundle(evs []*Event, viewer string) {
+// bundle adds unsigned["m.relations"] thread summaries to thread roots,
+// from replies up to stream position upTo (what the viewer may see).
+func (s *Server) bundle(evs []*Event, viewer string, upTo int64) {
+	byID := map[string]*Event{}
+	args := []any{viewer}
 	for _, e := range evs {
-		if e.StateKey != nil {
-			continue
+		if e.StateKey == nil && byID[e.EventID] == nil {
+			byID[e.EventID] = e
+			args = append(args, e.EventID)
 		}
-		var count int64
-		var latest sql.NullString
-		s.db.QueryRow(`SELECT COUNT(*), (SELECT event_id FROM events WHERE rel_event_id = ?1 AND rel_type = 'm.thread'
-			ORDER BY stream DESC LIMIT 1) FROM events WHERE rel_event_id = ?1 AND rel_type = 'm.thread'`, e.EventID).Scan(&count, &latest)
-		if count == 0 {
-			continue
+	}
+	if len(byID) == 0 {
+		return
+	}
+	type thread struct {
+		root                string
+		count, mine, latest int64
+	}
+	rows, err := s.db.Query(`SELECT rel_event_id, COUNT(*), SUM(sender = ?), MAX(stream) FROM events
+		WHERE rel_event_id IN (?`+strings.Repeat(",?", len(byID)-1)+`) AND rel_type = 'm.thread' AND hidden = 0
+		AND stream <= ? GROUP BY rel_event_id`, append(args, upTo)...)
+	if err != nil {
+		return
+	}
+	var threads []thread
+	for rows.Next() {
+		var t thread
+		if rows.Scan(&t.root, &t.count, &t.mine, &t.latest) == nil {
+			threads = append(threads, t)
 		}
-		le, _ := getEvent(s.db, latest.String)
-		var mine int
-		s.db.QueryRow(`SELECT COUNT(*) FROM events WHERE rel_event_id = ? AND rel_type = 'm.thread' AND sender = ?`,
-			e.EventID, viewer).Scan(&mine)
-		th := map[string]any{"count": count, "current_user_participated": mine > 0 || e.Sender == viewer}
-		if le != nil {
+	}
+	rows.Close()
+	for _, t := range threads {
+		e := byID[t.root]
+		th := map[string]any{"count": t.count, "current_user_participated": t.mine > 0 || e.Sender == viewer}
+		if le, err := scanEvent(s.db.QueryRow("SELECT "+evCols+" FROM events WHERE stream = ?", t.latest)); err == nil {
 			th["latest_event"] = le.clientJSON(viewer, "", true)
 		}
 		if e.Unsigned == nil {
@@ -944,10 +1160,10 @@ func (s *Server) hRelations(w http.ResponseWriter, r *http.Request, sess *Sessio
 	}
 	forward := q.Get("dir") == "f"
 	// "from": upper bound going back, lower bound going forward
-	var lower int64
+	lower := int64(math.MinInt64) // backfilled events have negative positions
 	upper := max
 	if f := q.Get("from"); f != "" {
-		if n, ok := parseToken(f); ok {
+		if n, ok := parseHistoryToken(f); ok {
 			if forward {
 				lower = n
 			} else if n < upper {
@@ -1000,7 +1216,7 @@ func (s *Server) hThreads(w http.ResponseWriter, r *http.Request, sess *Session)
 	}
 	upper := max
 	if f := q.Get("from"); f != "" {
-		if n, ok := parseToken(f); ok && n < upper {
+		if n, ok := parseHistoryToken(f); ok && n < upper {
 			upper = n
 		}
 	}
@@ -1034,7 +1250,7 @@ func (s *Server) hThreads(w http.ResponseWriter, r *http.Request, sess *Session)
 			evs = append(evs, e)
 		}
 	}
-	s.bundle(evs, sess.UserID)
+	s.bundle(evs, sess.UserID, max)
 	resp := map[string]any{"chunk": renderEvents(evs, sess.UserID, sess.DeviceID, true)}
 	if len(list) == limit {
 		resp["next_batch"] = tok(list[len(list)-1].last - 1)

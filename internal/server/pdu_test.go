@@ -15,6 +15,7 @@ import (
 // code (event_auth.py, redact_event_dict, add_hashes_and_signatures): random
 // room states and events with Synapse's allow/deny verdict and auth event
 // types, and events with their redacted form, hashes, signature and event ID.
+// synapse_vectors_v12.json.gz is the same for room version 12, by 1.167.1.
 
 type vecEvent struct {
 	EventID  string          `json:"event_id"`
@@ -55,8 +56,14 @@ type synapseVecs struct {
 	} `json:"pdu"`
 }
 
-func loadSynapseVecs(t *testing.T) *synapseVecs {
-	f, err := os.Open("testdata/synapse_vectors.json.gz")
+func eachSynapseVecs(t *testing.T, check func(t *testing.T, v *synapseVecs)) {
+	for _, file := range []string{"synapse_vectors", "synapse_vectors_v12"} {
+		t.Run(file, func(t *testing.T) { check(t, loadSynapseVecs(t, file)) })
+	}
+}
+
+func loadSynapseVecs(t *testing.T, file string) *synapseVecs {
+	f, err := os.Open("testdata/" + file + ".json.gz")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,8 +79,9 @@ func loadSynapseVecs(t *testing.T) *synapseVecs {
 	return &v
 }
 
-func TestAuthRulesMatchSynapse(t *testing.T) {
-	v := loadSynapseVecs(t)
+func TestAuthRulesMatchSynapse(t *testing.T) { eachSynapseVecs(t, checkAuthRules) }
+
+func checkAuthRules(t *testing.T, v *synapseVecs) {
 	allowed := 0
 	for i, c := range v.Auth.Cases {
 		st := v.Auth.States[c.S]
@@ -136,8 +144,9 @@ func canonOf(t *testing.T, raw []byte) string {
 	return string(b)
 }
 
-func TestPDUsMatchSynapse(t *testing.T) {
-	v := loadSynapseVecs(t)
+func TestPDUsMatchSynapse(t *testing.T) { eachSynapseVecs(t, checkPDUs) }
+
+func checkPDUs(t *testing.T, v *synapseVecs) {
 	seed, err := decodeB64(v.Seed)
 	if err != nil {
 		t.Fatal(err)
@@ -203,7 +212,8 @@ func mustCanon(t *testing.T, v any) string {
 func fedTestServer(t *testing.T, dir string, federation bool) *Server {
 	t.Helper()
 	cfg := &Config{ServerName: "fed.test", PublicBaseURL: "https://fed.test",
-		Database: dir + "/t.db", MediaDir: dir + "/m", MaxUploadBytes: 1 << 20, Registration: true, Federation: federation}
+		Database: dir + "/t.db", MediaDir: dir + "/m", MaxUploadBytes: 1 << 20, Registration: true, Federation: federation,
+		DefaultRoomVersion: "10"}
 	s, err := newServer(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -263,6 +273,12 @@ func checkRoomGraph(t *testing.T, s *Server, roomID string) []map[string]any {
 		}
 		auth := authState{}
 		ids, _ := pdu["auth_events"].([]any)
+		if cid := createIDOf(roomID); cid != "" && ev.Type != "m.room.create" {
+			ids = append([]any{cid}, ids...) // so listing it as well is a duplicate
+		}
+		if _, has := pdu["room_id"]; has == (createIDOf(roomID) == id) {
+			t.Errorf("event %d (%s): has a room_id: %v", i, ev.Type, has)
+		}
 		var prevIDs []string
 		for _, p := range prevs {
 			prevIDs = append(prevIDs, p.(string))
@@ -303,7 +319,7 @@ func TestFederatedRoomEvents(t *testing.T) {
 	h := s.routes()
 	alice, at := addUser(t, s, "alice")
 	_, bt := addUser(t, s, "bob")
-	for _, ver := range []string{"10", "11"} {
+	for _, ver := range supportedRoomVersions {
 		code, res := do(t, h, "POST", "/_matrix/client/v3/createRoom", at, map[string]any{
 			"preset": "public_chat", "name": "fed", "room_version": ver, "room_alias_name": "fed" + ver,
 			"invite": []string{"@bob:fed.test"}})
@@ -339,8 +355,8 @@ func TestFederatedRoomEvents(t *testing.T) {
 			t.Errorf("bob (level 0) set the topic: %d", code)
 		}
 		if code, _ := do(t, h, "PUT", "/_matrix/client/v3/rooms/"+room+"/state/m.room.power_levels/", at, map[string]any{
-			"users": map[string]any{alice: 100, "@bob:fed.test": 50}, "notifications": map[string]any{"room": 101}}); code != 403 {
-			t.Errorf("alice set a notification level above her own: %d", code)
+			"users": map[string]any{alice: 100, "@bob:fed.test": 50}, "notifications": map[string]any{"room": 101}}); code != 403 && !(ver == "12" && code == 400) {
+			t.Errorf("alice set a notification level above her own, or in v12 gave herself a level: %d", code)
 		}
 		code, _ = do(t, h, "PUT", "/_matrix/client/v3/rooms/"+room+"/redact/"+msgID+"/r"+ver, at, map[string]any{"reason": "spam"})
 		if code != 200 {
@@ -485,7 +501,7 @@ func FuzzAuthRules(f *testing.F) {
 				Content: json.RawMessage(`{"public_key":"` + content + `"}`)},
 		}
 		authTypes(ev)
-		for _, v := range []string{"10", "11"} {
+		for _, v := range supportedRoomVersions {
 			checkAuth(v, ev, []string{"$c"}, auth)
 			r, _ := rulesFor(v)
 			c, err := decodeJSONNumbers([]byte(content))
@@ -529,7 +545,7 @@ func FuzzParsePDU(f *testing.F) {
 	f.Add(`{"type":"m.room.create","room_id":"!r:x","sender":"@a:x","state_key":"","content":{"room_version":"10","creator":"@a:x"},"origin_server_ts":1,"depth":1,"prev_events":[],"auth_events":[],"hashes":{"sha256":"x"},"signatures":{}}`)
 	f.Add(`{"type":1}`)
 	f.Fuzz(func(t *testing.T, raw string) {
-		for _, v := range []string{"10", "11"} {
+		for _, v := range supportedRoomVersions {
 			ev, pdu, err := parsePDU(v, []byte(raw))
 			if err != nil {
 				continue

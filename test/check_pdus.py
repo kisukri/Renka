@@ -1,7 +1,7 @@
 """Checks PDUs written by renka with Synapse's own code.
 
     RENKA_DUMP_PDUS=/tmp/pdus go test -run TestFederatedRoomEvents ./internal/server
-    python check_pdus.py /tmp/pdus.10.json /tmp/pdus.11.json   # in a venv with matrix-synapse
+    python check_pdus.py /tmp/pdus.10.json /tmp/pdus.11.json /tmp/pdus.12.json   # in a venv with matrix-synapse
 
 For every event: Synapse computes the same event ID, the content hash and
 signature verify, and the event passes Synapse's auth rules against the
@@ -12,7 +12,11 @@ from synapse.api.room_versions import KNOWN_ROOM_VERSIONS
 from synapse.events import make_event_from_dict
 from synapse import event_auth
 from synapse.crypto.event_signing import check_event_content_hash
-from synapse.synapse_rust.events import redact_event_dict
+try:
+    from synapse.synapse_rust.events import redact_event_dict
+except ImportError:  # newer Synapse
+    from synapse.events.utils import prune_event
+    redact_event_dict = lambda rv, d: prune_event(make_event_from_dict(d, rv)).get_dict()
 from signedjson.key import decode_verify_key_bytes
 from signedjson.sign import verify_signed_json
 from unpaddedbase64 import decode_base64

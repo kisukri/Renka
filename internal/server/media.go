@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/draw"
@@ -202,9 +204,13 @@ func (s *Server) thumbnailFor(m *mediaInfo, q url.Values) ([]byte, string) {
 		method = "crop"
 	}
 	cache := filepath.Join(s.cfg.MediaDir, "thumbs", fmt.Sprintf("%s-%dx%d-%s", m.key, tw, th, method))
-	outType := "image/jpeg"
+	outType, stale := "image/jpeg", ""
 	if ct == "image/png" {
 		outType = "image/png"
+	} else {
+		// JPEGs used to be cached without applying their orientation
+		stale = cache
+		cache += "-upright"
 	}
 	if data, err := os.ReadFile(cache); err == nil {
 		return data, outType
@@ -214,6 +220,9 @@ func (s *Server) thumbnailFor(m *mediaInfo, q url.Values) ([]byte, string) {
 		return nil, ""
 	}
 	writeFileAtomic(cache, data)
+	if stale != "" {
+		os.Remove(stale)
+	}
 	return data, outType
 }
 
@@ -275,6 +284,14 @@ func (s *Server) makeThumbnail(path string, tw, th int, crop bool, outType strin
 	if err != nil {
 		return nil, err
 	}
+	orient := 1
+	if outType == "image/jpeg" {
+		f.Seek(0, io.SeekStart)
+		orient = jpegOrientation(f)
+	}
+	if orient >= 5 {
+		tw, th = th, tw // scaled as stored, turned afterwards
+	}
 	if cfg.Width*cfg.Height > 16_000_000 || (cfg.Width <= tw && cfg.Height <= th) {
 		return nil, nil
 	}
@@ -309,7 +326,7 @@ func (s *Server) makeThumbnail(path string, tw, th int, crop bool, outType strin
 	rgba := image.NewRGBA(image.Rect(0, 0, srcRect.Dx(), srcRect.Dy()))
 	draw.Draw(rgba, rgba.Bounds(), img, srcRect.Min, draw.Src)
 	img = nil
-	dst := boxDownscale(rgba, dw, dh)
+	dst := turnUpright(boxDownscale(rgba, dw, dh), orient)
 	var buf bytes.Buffer
 	if outType == "image/png" {
 		err = png.Encode(&buf, dst)
@@ -317,6 +334,96 @@ func (s *Server) makeThumbnail(path string, tw, th int, crop bool, outType strin
 		err = jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 82})
 	}
 	return buf.Bytes(), err
+}
+
+// jpegOrientation reads the EXIF orientation (1-8) phones store instead of
+// turning the picture. Thumbnails carry no EXIF, so they have to be turned.
+func jpegOrientation(r io.Reader) int {
+	br := bufio.NewReader(r)
+	var b [4]byte
+	if _, err := io.ReadFull(br, b[:2]); err != nil || b[0] != 0xFF || b[1] != 0xD8 {
+		return 1
+	}
+	for {
+		if _, err := io.ReadFull(br, b[:]); err != nil || b[0] != 0xFF || b[1] == 0xDA {
+			return 1 // the picture itself starts
+		}
+		n := int(binary.BigEndian.Uint16(b[2:])) - 2
+		if n < 0 {
+			return 1
+		}
+		seg := make([]byte, n)
+		if _, err := io.ReadFull(br, seg); err != nil {
+			return 1
+		}
+		if b[1] == 0xE1 && bytes.HasPrefix(seg, []byte("Exif\x00\x00")) {
+			return exifOrientation(seg[6:])
+		}
+	}
+}
+
+func exifOrientation(t []byte) int {
+	if len(t) < 8 {
+		return 1
+	}
+	var bo binary.ByteOrder = binary.LittleEndian
+	if t[0] == 'M' {
+		bo = binary.BigEndian
+	}
+	at := int64(bo.Uint32(t[4:]))
+	if at+2 > int64(len(t)) {
+		return 1
+	}
+	entries := int64(bo.Uint16(t[at:]))
+	for i := int64(0); i < entries; i++ {
+		e := at + 2 + i*12
+		if e+12 > int64(len(t)) {
+			break
+		}
+		if bo.Uint16(t[e:]) == 0x0112 {
+			if o := int(bo.Uint16(t[e+8:])); o >= 1 && o <= 8 {
+				return o
+			}
+			break
+		}
+	}
+	return 1
+}
+
+// turnUpright applies an EXIF orientation.
+func turnUpright(src *image.RGBA, orient int) *image.RGBA {
+	if orient <= 1 {
+		return src
+	}
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dw, dh := w, h
+	if orient >= 5 {
+		dw, dh = h, w
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < dh; y++ {
+		for x := 0; x < dw; x++ {
+			sx, sy := x, y
+			switch orient {
+			case 2:
+				sx = w - 1 - x
+			case 3:
+				sx, sy = w-1-x, h-1-y
+			case 4:
+				sy = h - 1 - y
+			case 5:
+				sx, sy = y, x
+			case 6:
+				sx, sy = y, h-1-x
+			case 7:
+				sx, sy = w-1-y, h-1-x
+			case 8:
+				sx, sy = w-1-y, x
+			}
+			dst.SetRGBA(x, y, src.RGBAAt(sx, sy))
+		}
+	}
+	return dst
 }
 
 // boxDownscale averages blocks of source pixels into each destination pixel.

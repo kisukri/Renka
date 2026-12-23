@@ -9,8 +9,6 @@ import (
 	"strings"
 )
 
-const defaultRoomVersion = "10"
-
 // Event is a stored room event.
 type Event struct {
 	Stream          int64
@@ -375,6 +373,7 @@ func validatePowerLevels(content json.RawMessage) error {
 }
 
 type powerLevels struct {
+	creators                                  map[string]bool // v12: above every level
 	users                                     map[string]int64
 	events                                    map[string]int64
 	usersDefault, eventsDefault, stateDefault int64
@@ -416,19 +415,28 @@ func loadPowerLevels(q querier, roomID string, create *Event) (*powerLevels, err
 	if err != nil {
 		return nil, err
 	}
+	var r roomRules
+	if create != nil {
+		r, _ = rulesFor(roomVersion(q, roomID))
+	}
 	if pe != nil {
-		return parsePowerLevels(pe.Content), nil
+		p := parsePowerLevels(pe.Content)
+		p.creators = creatorsOf(r, create)
+		return p, nil
 	}
 	// No power levels yet: the creator has 100, everyone else 0 (auth rules).
 	p := parsePowerLevels([]byte(`{}`))
+	p.creators = creatorsOf(r, create)
 	if create != nil {
-		r, _ := rulesFor(roomVersion(q, roomID))
 		p.users[creatorOf(r, create)] = 100
 	}
 	return p, nil
 }
 
 func (p *powerLevels) userLevel(u string) int64 {
+	if p.creators[u] {
+		return creatorLevel
+	}
 	if v, ok := p.users[u]; ok {
 		return v
 	}
@@ -518,9 +526,7 @@ func (s *Server) redact(tx *sql.Tx, roomID, sender, targetID string, content map
 	if target == nil || target.RoomID != roomID {
 		return nil, errNotFound("event not found")
 	}
-	// A redacted m.room.encryption loses its algorithm and later joiners
-	// would send plaintext. Redacting the create event is pointless.
-	if target.Type == "m.room.create" || target.Type == "m.room.encryption" {
+	if !redactable(roomVersion(tx, roomID), target.Type) {
 		return nil, errForbidden("this event cannot be redacted")
 	}
 	if m, _ := getMembership(tx, roomID, sender); m != "join" {
@@ -547,24 +553,52 @@ func (s *Server) redact(tx *sql.Tx, roomID, sender, targetID string, content map
 	if err := s.storeEvent(tx, ev); err != nil {
 		return nil, err
 	}
-	because, _ := json.Marshal(ev.clientJSON("", "", true))
-	if target.RedactedBecause == nil {
-		// m.relates_to is gone too
-		ver := roomVersion(tx, roomID)
-		var pdu sql.NullString
-		if err := tx.QueryRow("SELECT pdu FROM events WHERE event_id = ?", targetID).Scan(&pdu); err != nil {
-			return nil, err
-		}
-		if pdu.Valid {
-			red, err := redactStoredPDU(ver, pdu.String)
-			if err != nil {
-				return nil, err
-			}
-			pdu.String = red
-		}
-		_, err = tx.Exec(`UPDATE events SET content = ?, redacted_because = ?, rel_event_id = NULL, rel_type = NULL,
-			pdu = ? WHERE event_id = ?`,
-			string(pruneContent(target.Type, target.Content, ver)), string(because), pdu, targetID)
+	return ev, applyRedaction(tx, roomVersion(tx, roomID), target, ev)
+}
+
+// redactable: some events must keep their content, or redacting them would
+// change the room for people without the power to change it.
+func redactable(version, typ string) bool {
+	switch typ {
+	case "m.room.create", // pointless
+		"m.room.encryption", // no algorithm: later joiners would send plaintext
+		"m.room.server_acl": // no allow list: every server is banned
+		return false
+	case "m.room.power_levels": // before version 11 this drops the invite level
+		r, _ := rulesFor(version)
+		return r.newRedaction
 	}
-	return ev, err
+	return true
+}
+
+// applyRedaction prunes target, stored content and PDU alike, because of red.
+func applyRedaction(tx *sql.Tx, version string, target, red *Event) error {
+	if target.RedactedBecause != nil {
+		return nil
+	}
+	because, _ := json.Marshal(red.clientJSON("", "", true))
+	var pdu sql.NullString
+	if err := tx.QueryRow("SELECT pdu FROM events WHERE event_id = ?", target.EventID).Scan(&pdu); err != nil {
+		return err
+	}
+	if pdu.Valid {
+		p, err := redactStoredPDU(version, pdu.String)
+		if err != nil {
+			return err
+		}
+		pdu.String = p
+	}
+	pruned := string(pruneContent(target.Type, target.Content, version))
+	// m.relates_to is gone too
+	if _, err := tx.Exec(`UPDATE events SET content = ?, redacted_because = ?, rel_event_id = NULL, rel_type = NULL,
+		pdu = ? WHERE event_id = ?`, pruned, string(because), pdu, target.EventID); err != nil {
+		return err
+	}
+	if target.StateKey == nil {
+		return nil
+	}
+	// the state events that replaced it carry a copy
+	_, err := tx.Exec(`UPDATE events SET prev_content = ? WHERE room_id = ? AND type = ? AND state_key = ? AND stream > ?
+		AND prev_content = ?`, pruned, target.RoomID, target.Type, *target.StateKey, target.Stream, string(target.Content))
+	return err
 }

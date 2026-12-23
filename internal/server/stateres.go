@@ -5,7 +5,8 @@ import (
 	"sort"
 )
 
-// State resolution v2, step by step as in Synapse's state/v2.py.
+// State resolution v2, step by step as in Synapse's state/v2.py, and v2.1
+// (room version 12, MSC4297).
 
 // stateMap is a room state: (type, state_key) -> event ID.
 type stateMap map[stateTuple]string
@@ -14,6 +15,7 @@ type stateMap map[stateTuple]string
 type eventGetter func(id string) *Event
 
 func resolveState(version string, sets []stateMap, get eventGetter) stateMap {
+	r, _ := rulesFor(version)
 	unconflicted, conflicted := separateState(sets)
 	if len(conflicted) == 0 {
 		return unconflicted
@@ -21,6 +23,11 @@ func resolveState(version string, sets []stateMap, get eventGetter) stateMap {
 	full := map[string]bool{}
 	for _, ids := range conflicted {
 		for _, id := range ids {
+			full[id] = true
+		}
+	}
+	if r.stateResV21 {
+		for id := range conflictedSubgraph(full, get) {
 			full[id] = true
 		}
 	}
@@ -40,7 +47,11 @@ func resolveState(version string, sets []stateMap, get eventGetter) stateMap {
 		}
 	}
 	sortedPower := reverseTopologicalPowerSort(version, power, full, get)
-	resolved := iterativeAuthChecks(version, sortedPower, unconflicted, get)
+	base := unconflicted
+	if r.stateResV21 {
+		base = nil // each event has to stand on its own auth events first
+	}
+	resolved := iterativeAuthChecks(version, sortedPower, base, get)
 
 	inPower := map[string]bool{}
 	for _, id := range sortedPower {
@@ -135,6 +146,35 @@ func authDifference(sets []stateMap, get eventGetter) map[string]bool {
 	return diff
 }
 
+// conflictedSubgraph is every event on an auth chain path from one
+// conflicted event to another, the conflicted events included.
+func conflictedSubgraph(conflicted map[string]bool, get eventGetter) map[string]bool {
+	ids := make([]string, 0, len(conflicted))
+	for id := range conflicted {
+		ids = append(ids, id)
+	}
+	// below the conflicted events ...
+	citedBy := map[string][]string{}
+	for id := range authChain(ids, get) {
+		if ev := get(id); ev != nil {
+			for _, a := range ev.AuthEvents {
+				citedBy[a] = append(citedBy[a], id)
+			}
+		}
+	}
+	// ... and above one of them
+	out := map[string]bool{}
+	for len(ids) > 0 {
+		id := ids[len(ids)-1]
+		ids = ids[:len(ids)-1]
+		if !out[id] {
+			out[id] = true
+			ids = append(ids, citedBy[id]...)
+		}
+	}
+	return out
+}
+
 func isPowerEvent(ev *Event) bool {
 	if ev == nil || ev.StateKey == nil {
 		return false
@@ -168,6 +208,9 @@ func senderPowerLevel(version string, ev *Event, get eventGetter) int64 {
 				create = a
 			}
 		}
+	}
+	if creatorsOf(r, create)[ev.Sender] {
+		return creatorLevel
 	}
 	if pl == nil {
 		if create != nil && creatorOf(r, create) == ev.Sender {

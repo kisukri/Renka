@@ -215,7 +215,7 @@ func (s *Server) stateForServer(r *http.Request, origin string, full bool) (any,
 		for _, id := range ids {
 			delete(chain, id)
 		}
-		var chainIDs []string
+		chainIDs := []string{} // never null: Synapse gives up on the whole gap
 		for id := range chain {
 			chainIDs = append(chainIDs, id)
 		}
@@ -525,6 +525,9 @@ func (s *Server) handleEDU(origin string, raw json.RawMessage) {
 					if tx.QueryRow("SELECT 1 FROM events WHERE event_id = ? AND room_id = ? AND hidden = 0", evID, room).Scan(&x) != nil {
 						return nil
 					}
+					if receiptMovesBack(tx, room, uid, "m.read", evID) {
+						return nil
+					}
 					st := s.nextFor(change{room: room})
 					_, err := tx.Exec(`INSERT OR REPLACE INTO receipts (room_id, user_id, type, event_id, ts, stream)
 						VALUES (?,?,?,?,?,?)`, room, uid, "m.read", evID, rc.Data.TS, st)
@@ -626,8 +629,20 @@ func (s *Server) hFedSendMembership(membership string) fedHandler {
 		if membershipOf(ev) != membership {
 			return nil, errBadJSON("expected membership " + membership)
 		}
+		if membership == "join" {
+			if err := s.authorizeBase(s.db, roomID); err != nil {
+				return nil, err
+			}
+			if !s.localMemberIn(roomID) {
+				return nil, errNotFound("this server is not in the room")
+			}
+		}
 		rules, _ := rulesFor(ri.version)
 		if au, ok := contentOf(ev)["join_authorised_via_users_server"].(string); ok && membership == "join" && s.isLocal(au) {
+			// our signature vouches for the user, so check they do qualify
+			if !s.mayCoSignJoin(roomID, ev.Sender) {
+				return nil, errForbidden("the user isn't in any of the rooms that allow joining this one")
+			}
 			red := without(redactPDU(rules, pdu), "unsigned")
 			if err := signJSON(red, s.cfg.ServerName, s.fedKey); err != nil {
 				return nil, err
@@ -680,6 +695,15 @@ func (s *Server) hFedSendMembership(membership string) fedHandler {
 	}
 }
 
+// mayCoSignJoin: the user is invited or in already, qualifies for the
+// restricted join, or needs nobody's word because the room is public.
+func (s *Server) mayCoSignJoin(roomID, uid string) bool {
+	if m, _ := getMembership(s.db, roomID, uid); m == "invite" || m == "join" {
+		return true
+	}
+	return stateString(s.db, roomID, "m.room.join_rules", "", "join_rule") == "public" || s.joinAuthoriser(s.db, roomID, uid) != ""
+}
+
 // ---- invites to our users ----
 
 func (s *Server) hFedInvite(w http.ResponseWriter, r *http.Request, origin string, body []byte) (any, error) {
@@ -710,10 +734,15 @@ func (s *Server) hFedInvite(w http.ResponseWriter, r *http.Request, origin strin
 	if !s.isLocal(target) || s.db.QueryRow("SELECT 1 FROM users WHERE user_id = ? AND deactivated = 0 AND password_hash != '!'", target).Scan(&x) != nil {
 		return nil, errNotFound("no such user")
 	}
-	if ri, ok := getRoomInfo(s.db, ev.RoomID); ok && !ri.federated {
-		return nil, errForbidden("room ID clashes with a local room")
+	if ri, ok := getRoomInfo(s.db, ev.RoomID); ok {
+		if !ri.federated {
+			return nil, errForbidden("room ID clashes with a local room")
+		}
+		if err := s.authorizeBase(s.db, ev.RoomID); err != nil {
+			return nil, err
+		}
 	}
-	if domainOf(ev.RoomID) == s.cfg.ServerName {
+	if s.isLocal(ev.RoomID) {
 		if _, ok := getRoomInfo(s.db, ev.RoomID); !ok {
 			return nil, errForbidden("unknown room of this server")
 		}
@@ -738,7 +767,7 @@ func (s *Server) hFedInvite(w http.ResponseWriter, r *http.Request, origin strin
 		// we're in the room: the invite reaches us through the room itself
 		return map[string]any{"event": pdu}, nil
 	}
-	var stripped []any
+	stripped := []any{}
 	for i, raw := range req.InviteState {
 		if i >= 20 {
 			break
@@ -751,6 +780,18 @@ func (s *Server) hFedInvite(w http.ResponseWriter, r *http.Request, origin strin
 		}
 		if json.Unmarshal(raw, &st) != nil || st.StateKey == nil || len(st.Content) > 4096 || len(st.Type) > 255 {
 			continue
+		}
+		if st.Type == "m.room.create" && rules.hashRoomID {
+			// the room ID proves a whole create event; older servers send a stripped one
+			var full struct {
+				Hashes json.RawMessage `json:"hashes"`
+			}
+			json.Unmarshal(raw, &full)
+			if full.Hashes != nil {
+				if ce, _, err := parsePDU(req.RoomVersion, raw); err != nil || ce.RoomID != ev.RoomID {
+					return nil, errBadJSON("invite_room_state has another room's create event")
+				}
+			}
 		}
 		stripped = append(stripped, map[string]any{"type": st.Type, "state_key": *st.StateKey, "sender": st.Sender, "content": st.Content})
 	}

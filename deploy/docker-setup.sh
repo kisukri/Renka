@@ -1,6 +1,6 @@
 #!/bin/sh
-# Docker で Renka を動かすまでを全部やるスクリプト。
-# 使い方（リポジトリのトップで）: sudo sh deploy/docker-setup.sh
+# Renka を Docker で起動するための初期設定と更新を行う。
+# リポジトリのルートで実行: sudo sh deploy/docker-setup.sh
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -8,22 +8,22 @@ cd "$(dirname "$0")/.."
 say()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
 fail() { printf '\n\033[31mエラー: %s\033[0m\n' "$*" >&2; exit 1; }
 
-[ "$(id -u)" = 0 ] || fail "root で実行してください: sudo sh deploy/docker-setup.sh"
-command -v docker >/dev/null 2>&1 || fail "docker が見つかりません。先に Docker をインストールしてください。"
-docker compose version >/dev/null 2>&1 || fail "docker compose が使えません（Docker Compose v2 が必要です）。"
+[ "$(id -u)" = 0 ] || fail "root 権限で実行してください: sudo sh deploy/docker-setup.sh"
+command -v docker >/dev/null 2>&1 || fail "docker が見つかりません。Docker をインストールしてください。"
+docker compose version >/dev/null 2>&1 || fail "docker compose が使えません。Docker Compose v2 を確認してください。"
 
-# --- ドメイン ---
+# --- ドメインの設定 ---
 if [ -f data/renka.conf ]; then
-	say "data/renka.conf はもうあるので、そのまま使います（作り直すなら消してから再実行）。"
+	say "data/renka.conf が見つかりました。既存の設定を使います。新しく作成するには、ファイルを削除して再実行してください。"
 	DOMAIN=$(sed -n 's/^server_name *= *//p' data/renka.conf)
 else
-	say "Renka を動かすドメインを入力してください（例: matrix.example.com）"
+	say "Renka に使うドメインを入力してください（例: matrix.example.com）。"
 	printf 'ドメイン: '
 	read -r DOMAIN
-	# https:// や末尾の / を付けてしまっても大丈夫なように
+	# 入力に https:// や末尾の / が含まれていても受け付ける。
 	DOMAIN=$(printf '%s' "$DOMAIN" | sed -e 's|^[a-zA-Z]*://||' -e 's|/.*$||' -e 's/[[:space:]]//g')
 	case "$DOMAIN" in
-		"" | *[!A-Za-z0-9.:-]*) fail "ドメインの形がおかしいです: '$DOMAIN'" ;;
+		"" | *[!A-Za-z0-9.:-]*) fail "ドメインの形式が正しくありません: '$DOMAIN'" ;;
 	esac
 	mkdir -p data
 	sed -e "s|^server_name.*|server_name = $DOMAIN|" \
@@ -32,10 +32,10 @@ else
 		-e "s|^database.*|database = /data/renka.db|" \
 		-e "s|^media_dir.*|media_dir = /data/media|" \
 		deploy/renka.conf.example > data/renka.conf
-	say "data/renka.conf を作りました（ドメイン: $DOMAIN）"
+	say "data/renka.conf を作成しました（ドメイン: $DOMAIN）"
 fi
 
-# コンテナは uid 10001 で動くので、data をそのユーザーのものにする
+# data の所有者をコンテナの実行ユーザー（UID 10001）に合わせる。
 chown -R 10001:10001 data
 chmod 750 data
 chmod 640 data/renka.conf
@@ -55,11 +55,11 @@ port_busy() {
 	fi
 }
 docker compose stop >/dev/null 2>&1 || true
-port_busy && fail "8008 番ポートをほかのプログラムが使っています（systemd 版の Renka が動いていませんか？ 止めるなら: sudo systemctl disable --now renka）。"
-say "イメージをビルドして起動します（初回は数分かかります）"
+port_busy && fail "8008 番ポートは使用中です。systemd 版の Renka が起動していないか確認してください。systemd 版を停止して自動起動も無効にする場合は、次を実行します: sudo systemctl disable --now renka"
+say "Docker イメージをビルドしてコンテナを起動します。初回は数分かかります。"
 docker compose up -d --build
 
-say "起動を確認しています…"
+say "Renka の起動を確認しています…"
 up() {
 	if command -v curl >/dev/null 2>&1; then
 		curl -sf http://127.0.0.1:8008/_matrix/client/versions >/dev/null 2>&1
@@ -78,30 +78,30 @@ until up; do
 	fi
 	sleep 1
 done
-say "Renka は動いています（127.0.0.1:8008）"
+say "Renka が起動しました（127.0.0.1:8008）。"
 
-# --- 最初のユーザー ---
-say "管理者ユーザーを作ります。ユーザー名を入力してください（英小文字・数字。例: alice）"
-say "（もう作ってあるなら、何も入力せずに Enter）"
+# --- 管理者アカウントの作成 ---
+say "管理者のユーザー名を入力してください（半角の英小文字・数字、例: alice）。"
+say "すでに管理者がいる場合は、何も入力せずに Enter キーを押してください。"
 printf 'ユーザー名: '
 read -r NAME
 if [ -n "$NAME" ]; then
 	until docker compose exec renka /renka adduser -config /data/renka.conf -u "$NAME" -admin; do
-		say "もう一度試します（やめるなら Ctrl-C）"
+		say "もう一度入力してください（中止するには Ctrl-C）。"
 	done
 fi
 
 cat <<EOF
 
-$(printf '\033[1m')完了しました。$(printf '\033[0m')
+$(printf '\033[1m')Renka のセットアップが完了しました。$(printf '\033[0m')
 
-あとは HTTPS の設定だけです。Caddy を使うなら、次の 2 行をそのまま実行してください
-（/etc/caddy/Caddyfile を上書きします。Caddy でほかのサイトも動かしているなら、上書きせずに
-deploy/Caddyfile の中身を追記してください）：
+次に HTTPS を設定します。Caddy を使う場合は、以下の注意事項を確認してから次の 2 行を実行してください。
+注意：この 2 行は /etc/caddy/Caddyfile を上書きします。Caddy でほかのサイトも運用している場合は実行せず、
+既存の設定ファイルに deploy/Caddyfile の内容を追記してください。
 
   sed "s/matrix.example.com/$DOMAIN/g" deploy/Caddyfile | sudo tee /etc/caddy/Caddyfile >/dev/null
   sudo systemctl reload caddy
 
-（Caddy がまだなら先にインストール: https://caddyserver.com/docs/install ）
-そのあと Element などのアプリで、サーバーに https://$DOMAIN を指定してログインできます。
+Caddy をまだ導入していない場合は、先にインストールしてください: https://caddyserver.com/docs/install
+HTTPS の設定が済んだら、Element などのアプリでホームサーバーに https://$DOMAIN を指定してログインできます。
 EOF

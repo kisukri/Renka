@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"runtime"
@@ -74,6 +75,7 @@ type limiter struct {
 }
 type limitEntry struct {
 	count int
+	busy  int // of these, still being made (see take)
 	since time.Time
 }
 
@@ -86,6 +88,10 @@ func newLimiter(max int, window time.Duration) *limiter {
 func (l *limiter) check(key string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.checkLocked(key)
+}
+
+func (l *limiter) checkLocked(key string) error {
 	e := l.m[key]
 	if e == nil || time.Since(e.since) > l.window {
 		return nil
@@ -101,6 +107,10 @@ func (l *limiter) check(key string) error {
 func (l *limiter) record(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.recordLocked(key)
+}
+
+func (l *limiter) recordLocked(key string) {
 	if len(l.m) >= maxLimiterKeys { // keep memory bounded
 		for k, e := range l.m {
 			if time.Since(e.since) > l.window {
@@ -121,6 +131,46 @@ func (l *limiter) record(key string) {
 		l.m[key] = e
 	}
 	e.count++
+}
+
+// take counts an attempt before it is made, so parallel requests can't all
+// pass the check at once. Call done when the outcome is known: a good attempt
+// is not counted after all. If only attempts still being made fill the limit,
+// take waits for them, as good logins free their place at once.
+func (l *limiter) take(key string) (done func(ok bool), err error) {
+	for tries := 0; ; tries++ {
+		l.mu.Lock()
+		err := l.checkLocked(key)
+		if err == nil {
+			l.recordLocked(key)
+			e := l.m[key]
+			e.busy++
+			l.mu.Unlock()
+			return func(ok bool) { l.done(key, e, ok) }, nil
+		}
+		e := l.m[key]
+		waiting := e.count-e.busy < l.max
+		l.mu.Unlock()
+		if !waiting {
+			return nil, err
+		}
+		if tries == 100 {
+			return nil, &apiError{Status: 429, Code: "M_LIMIT_EXCEEDED", Msg: "too many attempts at once, try again",
+				Extra: map[string]any{"retry_after_ms": 1000}}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func (l *limiter) done(key string, e *limitEntry, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e.busy--
+	if ok {
+		if e.count--; e.count == 0 && l.m[key] == e {
+			delete(l.m, key)
+		}
+	}
 }
 
 // ---- users & devices ----
@@ -229,18 +279,24 @@ func (s *Server) requirePassword(r *http.Request, userID string, auth *uiaAuth) 
 		return uiaChallenge("m.login.password", "")
 	}
 	ip := s.clientIP(r)
-	if err := s.limiter.check(ip); err != nil {
+	done, err := s.limiter.take(ip)
+	if err != nil {
 		return err
 	}
+	ok := false
+	defer func() { done(ok) }()
 	var hash string
 	if err := s.db.QueryRow("SELECT password_hash FROM users WHERE user_id = ?", userID).Scan(&hash); err != nil {
-		s.limiter.record(ip)
+		if !errors.Is(err, sql.ErrNoRows) {
+			ok = true // not a wrong password
+			return err
+		}
 		return uiaChallenge("m.login.password", "invalid password")
 	}
 	if !checkPassword(hash, auth.Password) {
-		s.limiter.record(ip)
 		return uiaChallenge("m.login.password", "invalid password")
 	}
+	ok = true
 	return nil
 }
 
@@ -294,9 +350,6 @@ func (s *Server) hLogin(w http.ResponseWriter, r *http.Request, _ *Session) (any
 		return nil, errInvalidParam("device_id too long")
 	}
 	ip := s.clientIP(r)
-	if err := s.limiter.check(ip); err != nil {
-		return nil, err
-	}
 	user := req.Identifier.User
 	if user == "" {
 		user = req.User
@@ -306,23 +359,35 @@ func (s *Server) hLogin(w http.ResponseWriter, r *http.Request, _ *Session) (any
 		return nil, errForbidden("invalid username or password")
 	}
 	uid := "@" + local + ":" + s.cfg.ServerName
-	// Per-account limit too, so many IPs can't brute-force one account.
-	if err := s.acctLimiter.check(uid); err != nil {
+	done, err := s.limiter.take(ip)
+	if err != nil {
 		return nil, err
 	}
+	good := false
+	defer func() { done(good) }()
 	var hash string
 	if err := s.db.QueryRow("SELECT password_hash FROM users WHERE user_id = ?", uid).Scan(&hash); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			good = true // not a wrong password
+			return nil, err
+		}
 		checkPassword(dummyHash(), req.Password) // same cost as a real check: don't leak which users exist
-		s.limiter.record(ip)
 		return nil, errForbidden("invalid username or password")
 	}
+	// Per-account limit too, so many IPs can't brute-force one account. Only
+	// real accounts get entries, so attackers can't grow this map.
+	acctDone, err := s.acctLimiter.take(uid)
+	if err != nil {
+		good = true // nothing was tried
+		return nil, err
+	}
+	defer func() { acctDone(good) }()
 	if !checkPassword(hash, req.Password) {
-		s.limiter.record(ip)
-		s.acctLimiter.record(uid) // only real accounts get entries, so attackers can't grow this map
 		return nil, errForbidden("invalid username or password")
 	}
+	good = true
 	var deviceID, token string
-	err := s.write(func(tx *sql.Tx) error {
+	err = s.write(func(tx *sql.Tx) error {
 		var err error
 		deviceID, token, err = s.createDevice(tx, uid, req.DeviceID, req.DisplayName, ip)
 		return err
@@ -370,11 +435,13 @@ func (s *Server) hRegister(w http.ResponseWriter, r *http.Request, _ *Session) (
 		return nil, uiaChallenge(stage, "")
 	}
 	if stage == "m.login.registration_token" {
-		if err := s.limiter.check(ip); err != nil {
+		done, err := s.limiter.take(ip)
+		if err != nil {
 			return nil, err
 		}
-		if subtle.ConstantTimeCompare([]byte(req.Auth.Token), []byte(s.cfg.RegistrationToken)) != 1 {
-			s.limiter.record(ip)
+		ok := subtle.ConstantTimeCompare([]byte(req.Auth.Token), []byte(s.cfg.RegistrationToken)) == 1
+		done(ok)
+		if !ok {
 			return nil, uiaChallenge(stage, "invalid registration token")
 		}
 	}
@@ -385,16 +452,21 @@ func (s *Server) hRegister(w http.ResponseWriter, r *http.Request, _ *Session) (
 	if len(req.Password) < 8 {
 		return nil, errf(400, "M_WEAK_PASSWORD", "password must be at least 8 characters")
 	}
-	if err := s.createUser(local, req.Password, false); err != nil {
+	done, err := s.regLimiter.take(ip)
+	if err != nil {
 		return nil, err
 	}
-	s.regLimiter.record(ip)
+	err = s.createUser(local, req.Password, false)
+	done(err != nil) // only accounts that were made count
+	if err != nil {
+		return nil, err
+	}
 	uid := "@" + local + ":" + s.cfg.ServerName
 	if req.InhibitLogin {
 		return map[string]any{"user_id": uid}, nil
 	}
 	var deviceID, token string
-	err := s.write(func(tx *sql.Tx) error {
+	err = s.write(func(tx *sql.Tx) error {
 		var err error
 		deviceID, token, err = s.createDevice(tx, uid, req.DeviceID, req.DisplayName, s.clientIP(r))
 		return err
@@ -426,14 +498,13 @@ func (s *Server) hTokenValidity(w http.ResponseWriter, r *http.Request, _ *Sessi
 		return map[string]any{"valid": false}, nil
 	}
 	ip := s.clientIP(r)
-	if err := s.limiter.check(ip); err != nil {
+	done, err := s.limiter.take(ip)
+	if err != nil {
 		return nil, err
 	}
 	t := r.URL.Query().Get("token")
 	ok := subtle.ConstantTimeCompare([]byte(t), []byte(s.cfg.RegistrationToken)) == 1
-	if !ok {
-		s.limiter.record(ip)
-	}
+	done(ok)
 	return map[string]any{"valid": ok}, nil
 }
 
@@ -485,8 +556,9 @@ func (s *Server) hChangePassword(w http.ResponseWriter, r *http.Request, sess *S
 	if len(req.NewPassword) < 8 {
 		return nil, errf(400, "M_WEAK_PASSWORD", "password must be at least 8 characters")
 	}
+	hash := hashPassword(req.NewPassword) // slow on purpose: not under the write lock
 	return map[string]any{}, s.write(func(tx *sql.Tx) error {
-		if _, err := tx.Exec("UPDATE users SET password_hash = ? WHERE user_id = ?", hashPassword(req.NewPassword), sess.UserID); err != nil {
+		if _, err := tx.Exec("UPDATE users SET password_hash = ? WHERE user_id = ?", hash, sess.UserID); err != nil {
 			return err
 		}
 		if req.LogoutDevices == nil || *req.LogoutDevices {
@@ -604,10 +676,13 @@ func (s *Server) hDeleteDevices(w http.ResponseWriter, r *http.Request, sess *Se
 }
 
 func (s *Server) hCapabilities(w http.ResponseWriter, r *http.Request, _ *Session) (any, error) {
+	versions := map[string]string{}
+	for _, v := range supportedRoomVersions {
+		versions[v] = "stable"
+	}
 	return map[string]any{"capabilities": map[string]any{
 		"m.change_password": map[string]any{"enabled": true},
-		"m.room_versions": map[string]any{"default": defaultRoomVersion,
-			"available": map[string]string{"10": "stable", "11": "stable"}},
+		"m.room_versions":   map[string]any{"default": s.cfg.DefaultRoomVersion, "available": versions},
 		"m.set_displayname": map[string]any{"enabled": true},
 		"m.set_avatar_url":  map[string]any{"enabled": true},
 		"m.3pid_changes":    map[string]any{"enabled": false},

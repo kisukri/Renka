@@ -26,7 +26,7 @@ func newTestServer(t testing.TB) *Server {
 	cfg := &Config{
 		ServerName: "test.local", PublicBaseURL: "https://test.local", Listen: "127.0.0.1:0",
 		Database: filepath.Join(dir, "t.db"), MediaDir: filepath.Join(dir, "media"),
-		Registration: true, MaxUploadBytes: 1 << 20,
+		Registration: true, MaxUploadBytes: 1 << 20, DefaultRoomVersion: "10",
 	}
 	s, err := newServer(cfg)
 	if err != nil {
@@ -203,6 +203,7 @@ func TestLoadConfigRejectsBadValues(t *testing.T) {
 		"registration = maybe\n", "trust_proxy = 2\n", "memory_limit_mb = x\n", "nope = 1\n", "garbage line\n",
 		"public_base_url = ftp://x\n", "registration_token = short\n",
 		"media_quota_mb = -1\n", "media_quota_mb = lots\n", "search_all_users = maybe\n",
+		"default_room_version = 9\n", "default_room_version =\n",
 	} {
 		if _, err := loadConfig(write(good + extra)); err == nil {
 			t.Errorf("bad config line %q accepted", extra)

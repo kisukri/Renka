@@ -27,6 +27,7 @@ const (
 	maxPushersPerUser = 20
 	pushQueueSize     = 4096
 	pushConcurrency   = 8
+	maxPushRetrying   = 1000 // pushes waiting for another try; more are dropped
 )
 
 // ---- pushers API ----
@@ -139,6 +140,46 @@ type pushEnv struct {
 	memberCount int
 	senderLevel int64
 	notifLevels map[string]int64 // power_levels.notifications
+}
+
+// pushRoom is the part of pushEnv that is the same for a whole room.
+type pushRoom struct {
+	members     int
+	pl          *powerLevels
+	notifLevels map[string]int64
+}
+
+func loadPushRoom(q querier, roomID string) *pushRoom {
+	pr := &pushRoom{notifLevels: map[string]int64{}}
+	q.QueryRow("SELECT COUNT(*) FROM memberships WHERE room_id = ? AND membership = 'join'", roomID).Scan(&pr.members)
+	create, _ := getStateEvent(q, roomID, "m.room.create", "")
+	pr.pl, _ = loadPowerLevels(q, roomID, create)
+	if pe, _ := getStateEvent(q, roomID, "m.room.power_levels", ""); pe != nil {
+		var raw struct {
+			Notifications map[string]any `json:"notifications"`
+		}
+		json.Unmarshal(pe.Content, &raw)
+		for k, v := range raw.Notifications {
+			pr.notifLevels[k] = toInt(v, 50)
+		}
+	}
+	return pr
+}
+
+func (pr *pushRoom) env(ev *Event, uid, displayName string) *pushEnv {
+	var content map[string]any
+	dec := json.NewDecoder(bytes.NewReader(ev.Content))
+	dec.UseNumber()
+	dec.Decode(&content)
+	event := map[string]any{"type": ev.Type, "sender": ev.Sender, "room_id": ev.RoomID, "content": content}
+	if ev.StateKey != nil {
+		event["state_key"] = *ev.StateKey
+	}
+	env := &pushEnv{event: event, uid: uid, displayName: displayName, memberCount: pr.members, notifLevels: pr.notifLevels}
+	if pr.pl != nil {
+		env.senderLevel = pr.pl.userLevel(ev.Sender)
+	}
+	return env
 }
 
 // pushActions returns the first matching rule's actions (nil: no match).
@@ -403,6 +444,9 @@ func (s *Server) enqueuePush(evs []*Event, readers []string) {
 	}
 	jobs := make([]pushJob, 0, len(evs)+len(readers))
 	for _, e := range evs {
+		if e.RedactedBecause != nil {
+			continue // redacted before it got here
+		}
 		jobs = append(jobs, pushJob{ev: e})
 	}
 	for _, u := range readers {
@@ -469,36 +513,9 @@ func (s *Server) pushEvent(ev *Event) {
 		return
 	}
 
-	var content map[string]any
-	dec := json.NewDecoder(bytes.NewReader(ev.Content))
-	dec.UseNumber()
-	dec.Decode(&content)
-	event := map[string]any{"type": ev.Type, "sender": ev.Sender, "room_id": ev.RoomID, "content": content}
-	if ev.StateKey != nil {
-		event["state_key"] = *ev.StateKey
-	}
-	var members int
-	s.db.QueryRow("SELECT COUNT(*) FROM memberships WHERE room_id = ? AND membership = 'join'", ev.RoomID).Scan(&members)
-	create, _ := getStateEvent(s.db, ev.RoomID, "m.room.create", "")
-	pl, _ := loadPowerLevels(s.db, ev.RoomID, create)
-	notifLevels := map[string]int64{}
-	if pe, _ := getStateEvent(s.db, ev.RoomID, "m.room.power_levels", ""); pe != nil {
-		var raw struct {
-			Notifications map[string]any `json:"notifications"`
-		}
-		json.Unmarshal(pe.Content, &raw)
-		for k, v := range raw.Notifications {
-			notifLevels[k] = toInt(v, 50)
-		}
-	}
-	senderLevel := int64(0)
-	if pl != nil {
-		senderLevel = pl.userLevel(ev.Sender)
-	}
-
+	room := loadPushRoom(s.db, ev.RoomID)
 	for _, uid := range users {
-		env := &pushEnv{event: event, uid: uid, displayName: stateString(s.db, ev.RoomID, "m.room.member", uid, "displayname"),
-			memberCount: members, senderLevel: senderLevel, notifLevels: notifLevels}
+		env := room.env(ev, uid, stateString(s.db, ev.RoomID, "m.room.member", uid, "displayname"))
 		notify, tweaks := notifyTweaks(pushActions(loadPushRules(s.db, uid), env))
 		if !notify {
 			continue
@@ -587,53 +604,61 @@ func (s *Server) sendToPushers(uid string, notif, tweaks map[string]any, count i
 			"data": data, "tweaks": tweaks}}
 		body, _ := json.Marshal(map[string]any{"notification": n})
 		s.pushSem <- struct{}{}
-		go func(gw, uid, appID string) {
-			defer func() { <-s.pushSem }()
-			s.deliver(gw, body, uid, appID)
-		}(gw, uid, p.appID)
+		go s.deliver(gw, body, uid, p.appID)
 	}
 }
 
 // deliver POSTs to a gateway (a few retries) and drops rejected pushkeys.
+// Called with a push slot held, which it gives back; it holds none while
+// waiting to retry, so dead gateways don't use them all up.
 func (s *Server) deliver(gw string, body []byte, uid, appID string) {
-	for attempt, wait := 0, 2*time.Second; attempt < 3; attempt, wait = attempt+1, wait*4 {
-		if attempt > 0 {
-			time.Sleep(wait)
+	for attempt, wait := 0, 2*time.Second; ; attempt, wait = attempt+1, wait*4 {
+		retry := s.deliverOnce(gw, body, uid, appID)
+		<-s.pushSem
+		if !retry || attempt == 2 {
+			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		req, _ := http.NewRequestWithContext(ctx, "POST", gw, bytes.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := s.pushClient.Do(req)
-		if err != nil {
-			cancel()
-			if errors.Is(err, errPushAddress) {
-				return // refused by policy: retrying won't help
-			}
-			continue
+		if s.pushRetrying.Add(1) > maxPushRetrying {
+			s.pushRetrying.Add(-1)
+			return
 		}
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
-		cancel()
-		if resp.StatusCode == 429 || resp.StatusCode >= 500 {
-			continue
-		}
-		if resp.StatusCode == 200 {
-			var r struct {
-				Rejected []string `json:"rejected"`
-			}
-			if json.Unmarshal(raw, &r) == nil && len(r.Rejected) > 0 {
-				s.write(func(tx *sql.Tx) error {
-					for _, k := range r.Rejected {
-						if _, err := tx.Exec("DELETE FROM pushers WHERE user_id = ? AND app_id = ? AND pushkey = ?", uid, appID, k); err != nil {
-							return err
-						}
-					}
-					return nil
-				})
-			}
-		}
-		return
+		time.Sleep(wait)
+		s.pushRetrying.Add(-1)
+		s.pushSem <- struct{}{}
 	}
+}
+
+// deliverOnce reports whether trying again could help.
+func (s *Server) deliverOnce(gw string, body []byte, uid, appID string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", gw, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.pushClient.Do(req)
+	if err != nil {
+		return !errors.Is(err, errPushAddress) // refused by policy: retrying won't help
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+	if resp.StatusCode == 429 || resp.StatusCode >= 500 {
+		return true
+	}
+	if resp.StatusCode == 200 {
+		var r struct {
+			Rejected []string `json:"rejected"`
+		}
+		if json.Unmarshal(raw, &r) == nil && len(r.Rejected) > 0 {
+			s.write(func(tx *sql.Tx) error {
+				for _, k := range r.Rejected {
+					if _, err := tx.Exec("DELETE FROM pushers WHERE user_id = ? AND app_id = ? AND pushkey = ?", uid, appID, k); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}
+	}
+	return false
 }
 
 // ---- an HTTP client that can't be pointed at the inside ----

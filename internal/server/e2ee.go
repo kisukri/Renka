@@ -43,9 +43,10 @@ func (s *Server) hKeysUpload(w http.ResponseWriter, r *http.Request, sess *Sessi
 	}
 	err := s.write(func(tx *sql.Tx) error {
 		if req.DeviceKeys != nil {
-			b, _ := json.Marshal(req.DeviceKeys)
 			var old string
 			tx.QueryRow("SELECT keys FROM device_keys WHERE user_id = ? AND device_id = ?", sess.UserID, sess.DeviceID).Scan(&old)
+			keepSignatures(old, req.DeviceKeys)
+			b, _ := json.Marshal(req.DeviceKeys)
 			if old != string(b) {
 				if _, err := tx.Exec("INSERT OR REPLACE INTO device_keys (user_id, device_id, keys) VALUES (?,?,?)",
 					sess.UserID, sess.DeviceID, string(b)); err != nil {
@@ -248,6 +249,37 @@ func ownSignatures(obj map[string]any, signer string) map[string]any {
 	return out
 }
 
+// keepSignatures copies the signatures of the stored device keys (such as the
+// cross-signing one) to a re-upload of the same keys. New ones win.
+func keepSignatures(stored string, keys map[string]any) {
+	v, err := decodeJSONNumbers([]byte(stored))
+	old, _ := v.(map[string]any)
+	if err != nil || old == nil {
+		return
+	}
+	a, _ := json.Marshal(without(old, "signatures", "unsigned"))
+	b, _ := json.Marshal(without(keys, "signatures", "unsigned"))
+	if string(a) != string(b) {
+		return
+	}
+	all, _ := old["signatures"].(map[string]any)
+	if all == nil {
+		return
+	}
+	mine, _ := keys["signatures"].(map[string]any)
+	for signer, v := range mine {
+		sigs, _ := v.(map[string]any)
+		if have, _ := all[signer].(map[string]any); have != nil && sigs != nil {
+			for kid, sig := range sigs {
+				have[kid] = sig
+			}
+		} else {
+			all[signer] = v
+		}
+	}
+	keys["signatures"] = all
+}
+
 // mergeSignatures adds signer's signatures, leaving everyone else's alone.
 func mergeSignatures(stored, signer string, sigs map[string]any) (string, bool) {
 	var obj map[string]any
@@ -405,7 +437,8 @@ func (s *Server) hSendToDevice(w http.ResponseWriter, r *http.Request, sess *Ses
 	if err := readJSON(r, &req); err != nil {
 		return nil, err
 	}
-	typ, txn := r.PathValue("eventType"), "td:"+r.PathValue("txnId")
+	typ := r.PathValue("eventType")
+	txn := txnKey("to-device", typ, r.PathValue("txnId"))
 	return map[string]any{}, s.write(func(tx *sql.Tx) error {
 		if checkTxn(tx, sess, txn) != "" {
 			return nil

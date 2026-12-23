@@ -1,4 +1,4 @@
-# 説明は README の「リバースプロキシと HTTPS」を見てください。
+# Caddy の設定手順は README の「リバースプロキシと HTTPS」を参照してください。
 matrix.example.com {
 	request_body {
 		max_size 60MB

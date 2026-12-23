@@ -1,4 +1,4 @@
-# Nginx を使う場合の例。説明は README の「リバースプロキシと HTTPS」を見てください。
+# Nginx の設定例です。手順は README の「リバースプロキシと HTTPS」を参照してください。
 
 server {
     listen 443 ssl;

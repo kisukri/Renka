@@ -137,6 +137,9 @@ func currentStateGroup(q querier, roomID string) int64 {
 
 // setCurrentState updates room_state and memberships to match state.
 func (s *Server) setCurrentState(tx *sql.Tx, roomID string, group int64, state stateMap, stream int64) error {
+	if group != 0 && currentStateGroup(tx, roomID) == group {
+		return nil // nothing changed, as for every plain message
+	}
 	old := stateMap{}
 	rows, err := tx.Query("SELECT type, state_key, event_id FROM room_state WHERE room_id = ?", roomID)
 	if err != nil {

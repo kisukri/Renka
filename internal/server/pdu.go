@@ -31,6 +31,9 @@ var (
 type roomRules struct {
 	implicitCreator bool // v11: the creator is the create event's sender
 	newRedaction    bool // v11 redaction algorithm
+	hashRoomID      bool // v12: the room ID is the create event's ID (MSC4291)
+	creatorPower    bool // v12: creators stand above every power level (MSC4289)
+	stateResV21     bool // v12: state resolution v2.1 (MSC4297)
 }
 
 func rulesFor(version string) (roomRules, bool) {
@@ -39,8 +42,33 @@ func rulesFor(version string) (roomRules, bool) {
 		return roomRules{}, true
 	case "11":
 		return roomRules{implicitCreator: true, newRedaction: true}, true
+	case "12":
+		return roomRules{implicitCreator: true, newRedaction: true, hashRoomID: true, creatorPower: true, stateResV21: true}, true
 	}
 	return roomRules{}, false
+}
+
+// supportedRoomVersions are the versions rulesFor knows, oldest first.
+var supportedRoomVersions = []string{"10", "11", "12"}
+
+// createIDOf returns the create event's ID for a v12 room ID, which is that
+// ID with another sigil. Room IDs of older versions name a server: "".
+func createIDOf(roomID string) string {
+	if len(roomID) < 2 || roomID[0] != '!' || strings.Contains(roomID, ":") {
+		return ""
+	}
+	return "$" + roomID[1:]
+}
+
+func roomIDOf(createID string) string { return "!" + strings.TrimPrefix(createID, "$") }
+
+// isHashRoomID: "!" and an unpadded url-safe base64 sha256.
+func isHashRoomID(id string) bool {
+	if len(id) != 44 || id[0] != '!' {
+		return false
+	}
+	_, err := base64.RawURLEncoding.DecodeString(id[1:])
+	return err == nil
 }
 
 // knownRoomVersions are the versions a create event may name (any server's).
@@ -120,7 +148,44 @@ func creatorOf(r roomRules, create *Event) string {
 	return s
 }
 
+// creatorLevel is above anything a power levels event can hold: canonical JSON
+// has no integers from 2^53 on.
+const creatorLevel = maxSafeInt + 1
+
+// creatorsOf returns the users with creatorLevel: none before v12.
+func creatorsOf(r roomRules, create *Event) map[string]bool {
+	if !r.creatorPower || create == nil {
+		return nil
+	}
+	out := map[string]bool{create.Sender: true}
+	more, _ := contentOf(create)["additional_creators"].([]any)
+	for _, u := range more {
+		if s, ok := u.(string); ok {
+			out[s] = true
+		}
+	}
+	return out
+}
+
+// validCreators checks a create event's additional_creators.
+func validCreators(v any) bool {
+	list, ok := v.([]any)
+	if !ok {
+		return false
+	}
+	for _, u := range list {
+		s, ok := u.(string)
+		if !ok || !isUserID(s) || len(s) > 255 {
+			return false
+		}
+	}
+	return true
+}
+
 func userPowerLevel(r roomRules, uid string, auth authState) int64 {
+	if creatorsOf(r, auth[createTuple])[uid] {
+		return creatorLevel
+	}
 	if pl := auth[plTuple]; pl != nil {
 		c := contentOf(pl)
 		users, _ := c["users"].(map[string]any)
@@ -177,6 +242,7 @@ func canFederate(auth authState) bool {
 // ---- auth event selection ----
 
 // authTypes is the auth events selection (Synapse: auth_types_for_event).
+// v12 events need the create event too, but don't list it: the room ID does.
 func authTypes(ev *Event) []stateTuple {
 	if ev.Type == "m.room.create" {
 		return nil
@@ -214,7 +280,8 @@ func authTypes(ev *Event) []stateTuple {
 	return out
 }
 
-// loadAuthState reads ev's auth events from the room's current state.
+// loadAuthState reads ev's auth events from the room's current state. The
+// IDs are the ones to list in auth_events.
 func loadAuthState(q querier, ev *Event) (authState, []string, error) {
 	auth := authState{}
 	var ids []string
@@ -225,7 +292,9 @@ func loadAuthState(q querier, ev *Event) (authState, []string, error) {
 		}
 		if e != nil {
 			auth[t] = e
-			ids = append(ids, e.EventID)
+			if e.EventID != createIDOf(ev.RoomID) {
+				ids = append(ids, e.EventID)
+			}
 		}
 	}
 	return auth, ids, nil
@@ -241,7 +310,8 @@ func checkCreate(r roomRules, ev *Event, prevEvents []string) error {
 	if len(prevEvents) > 0 {
 		return authErr("create event has previous events")
 	}
-	if domainOf(ev.RoomID) != domainOf(ev.Sender) {
+	// v12: parsePDU made the room ID from the event itself
+	if !r.hashRoomID && domainOf(ev.RoomID) != domainOf(ev.Sender) {
 		return authErr("create event's room ID and sender are on different servers")
 	}
 	c := contentOf(ev)
@@ -260,6 +330,9 @@ func checkCreate(r roomRules, ev *Event, prevEvents []string) error {
 		if _, ok := c["creator"]; !ok {
 			return authErr("create event has no creator")
 		}
+	}
+	if v, ok := c["additional_creators"]; ok && r.creatorPower && !validCreators(v) {
+		return authErr("additional_creators must be an array of user IDs")
 	}
 	return nil
 }
@@ -567,6 +640,11 @@ func checkPowerLevels(r roomRules, ev *Event, auth authState) error {
 			}
 		}
 	}
+	for u := range creatorsOf(r, auth[createTuple]) {
+		if _, ok := newUsers[u]; ok {
+			return errBadJSON("the room's creators can't be given a power level: " + u)
+		}
+	}
 	cur := auth[plTuple]
 	if cur == nil {
 		return nil
@@ -778,7 +856,8 @@ func verifyPDUSignature(r roomRules, pdu map[string]any, server, keyID string, p
 
 // ---- storing local events in federated rooms ----
 
-const maxDepth = math.MaxInt64
+// canonical JSON has no bigger integers: past this we could not sign events
+const maxDepth = maxSafeInt
 
 // roomInfo is what storing an event needs to know about its room.
 type roomInfo struct {
@@ -833,7 +912,8 @@ func prevEventsFor(q querier, roomID string, federated bool) ([]string, int64, e
 }
 
 // buildPDU signs a local event and sets its ID. Content becomes canonical
-// (1.0 -> 1); floats can't be signed and are refused.
+// (1.0 -> 1); floats can't be signed and are refused. A v12 create event
+// also gets its room ID here.
 func (s *Server) buildPDU(tx *sql.Tx, r roomRules, ev *Event, prevEvents, authEvents []string, depth int64) ([]byte, error) {
 	if s.fedKey.priv == nil {
 		k, err := loadSigningKey(tx)
@@ -863,6 +943,10 @@ func (s *Server) buildPDU(tx *sql.Tx, r roomRules, ev *Event, prevEvents, authEv
 	if ev.StateKey != nil {
 		pdu["state_key"] = *ev.StateKey
 	}
+	newRoom := r.hashRoomID && ev.Type == "m.room.create"
+	if newRoom {
+		delete(pdu, "room_id")
+	}
 	if ev.Type == "m.room.redaction" && !r.newRedaction {
 		if red, ok := content.(map[string]any)["redacts"].(string); ok {
 			pdu["redacts"] = red
@@ -880,6 +964,9 @@ func (s *Server) buildPDU(tx *sql.Tx, r roomRules, ev *Event, prevEvents, authEv
 		return nil, errf(413, "M_TOO_LARGE", "event too large")
 	}
 	ev.EventID = id
+	if newRoom {
+		ev.RoomID = roomIDOf(id)
+	}
 	ev.Content = canon
 	return out, nil
 }

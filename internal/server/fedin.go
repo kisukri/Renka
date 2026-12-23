@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ const (
 var errNotInRoom = errors.New("this server is not in the room")
 
 // parsePDU checks the format and returns the event plus the raw PDU map.
+// In v12, AuthEvents also has the create event, which the PDU doesn't list.
 func parsePDU(version string, raw []byte) (*Event, map[string]any, error) {
 	r, ok := rulesFor(version)
 	if !ok {
@@ -57,9 +59,19 @@ func parsePDU(version string, raw []byte) (*Event, map[string]any, error) {
 	var okT, okR, okS bool
 	ev.Type, okT = str("type")
 	ev.RoomID, okR = str("room_id")
+	newRoom := r.hashRoomID && ev.Type == "m.room.create"
+	if newRoom { // it is the room ID: filled in below
+		if _, has := pdu["room_id"]; has {
+			return nil, nil, errors.New("create event has a room_id")
+		}
+		ev.RoomID, okR = "!", true
+	}
 	ev.Sender, okS = str("sender")
 	if !okT || !okR || !okS || !isUserID(ev.Sender) || !strings.HasPrefix(ev.RoomID, "!") {
 		return nil, nil, errors.New("event needs type, room_id and a valid sender")
+	}
+	if !newRoom && r.hashRoomID != isHashRoomID(ev.RoomID) || !r.hashRoomID && createIDOf(ev.RoomID) != "" {
+		return nil, nil, errors.New("room ID isn't valid in this room version")
 	}
 	if sk, has := pdu["state_key"]; has {
 		s, ok := sk.(string)
@@ -123,6 +135,14 @@ func parsePDU(version string, raw []byte) (*Event, map[string]any, error) {
 	}
 	if ev.EventID, err = eventIDFor(r, pdu); err != nil {
 		return nil, nil, err
+	}
+	if newRoom {
+		ev.RoomID = roomIDOf(ev.EventID)
+	} else if id := createIDOf(ev.RoomID); id != "" {
+		if slices.Contains(ev.AuthEvents, id) {
+			return nil, nil, errors.New("auth_events lists the create event")
+		}
+		ev.AuthEvents = append(ev.AuthEvents, id)
 	}
 	if ev.Type == "m.room.create" && ev.StateKey != nil && *ev.StateKey == "" {
 		if c := contentOf(ev); c["room_version"] != version && !(version == "1" && c["room_version"] == nil) {
@@ -226,6 +246,9 @@ func loadPDU(q querier, id string) (*storedPDU, error) {
 		return nil, err
 	}
 	e.AuthEvents, e.PrevEvents, e.Depth = g.Auth, g.Prev, asLevel(g.Depth)
+	if cid := createIDOf(e.RoomID); cid != "" && cid != id { // as in parsePDU
+		e.AuthEvents = append(e.AuthEvents, cid)
+	}
 	e.Rejected = sp.hidden == evRejected
 	sp.ev = e
 	return &sp, nil
@@ -317,6 +340,11 @@ func (s *Server) insertPDUAt(tx *sql.Tx, ev *Event, pdu map[string]any, hidden i
 	if err != nil {
 		return err
 	}
+	if ev.Type == "m.room.redaction" {
+		if err := liftRedacts(tx, ev, pdu); err != nil {
+			return err
+		}
+	}
 	if stream != 0 {
 		ev.Stream = stream
 	} else {
@@ -353,7 +381,122 @@ func (s *Server) insertPDUAt(tx *sql.Tx, ev *Event, pdu map[string]any, hidden i
 		prev_content, rel_event_id, rel_type, pdu, state_group, hidden) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		ev.Stream, ev.EventID, ev.RoomID, ev.Type, sk, ev.Sender, string(ev.Content), ev.OriginTS,
 		prev, nullStr(relID), nullStr(relType), string(raw), grp, hidden)
+	if err != nil {
+		return err
+	}
+	return applyStoredRedactions(tx, ev, hidden)
+}
+
+// liftRedacts puts a redaction's target where clients (and we) look for it:
+// before room version 11 it is a top-level key of the PDU, not in content.
+func liftRedacts(q querier, ev *Event, pdu map[string]any) error {
+	if r, _ := rulesFor(roomVersion(q, ev.RoomID)); r.newRedaction {
+		return nil
+	}
+	content := without(contentOf(ev), "redacts")
+	if target, ok := pdu["redacts"].(string); ok {
+		content["redacts"] = target
+	}
+	b, err := json.Marshal(content)
+	ev.Content = b
 	return err
+}
+
+// applyStoredRedactions carries out ev if it is a redaction, and any
+// redaction of ev that got here before it did.
+func applyStoredRedactions(tx *sql.Tx, ev *Event, hidden int) error {
+	version := roomVersion(tx, ev.RoomID)
+	apply := func(target, red *Event) error {
+		if target.RoomID != red.RoomID || !redactionAllowed(tx, version, target, red) {
+			return nil
+		}
+		return applyRedaction(tx, version, target, red)
+	}
+	if ev.Type == "m.room.redaction" && hidden == evVisible {
+		if id, _ := contentOf(ev)["redacts"].(string); id != "" {
+			target, err := getEvent(tx, id)
+			if err != nil {
+				return err
+			}
+			if target != nil {
+				if err := apply(target, ev); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	reds, err := queryEvents(tx, "SELECT "+evCols+` FROM events WHERE type = 'm.room.redaction'
+		AND json_extract(content, '$.redacts') = ? AND hidden = 0 AND room_id = ? ORDER BY stream`, ev.EventID, ev.RoomID)
+	if err != nil {
+		return err
+	}
+	for _, red := range reds {
+		target, err := getEvent(tx, ev.EventID)
+		if err != nil || target == nil || target.RedactedBecause != nil {
+			return err
+		}
+		if err := apply(target, red); err != nil {
+			return err
+		}
+	}
+	if len(reds) > 0 { // ev may be queued for push: it must not carry the old content
+		if e, err := getEvent(tx, ev.EventID); err == nil && e != nil {
+			ev.Content, ev.RedactedBecause = e.Content, e.RedactedBecause
+		}
+	}
+	return nil
+}
+
+// redactionAllowed: servers accept any redaction event, but it only takes
+// effect for someone with the power to redact or from the target's own server.
+func redactionAllowed(q querier, version string, target, red *Event) bool {
+	if !redactable(version, target.Type) {
+		return false
+	}
+	if domainOf(target.Sender) == domainOf(red.Sender) {
+		return true
+	}
+	sp, err := loadPDU(q, red.EventID)
+	if err != nil || sp == nil {
+		return false
+	}
+	get := pduGetter(q, nil)
+	var create, power *Event
+	if state, _, err := stateAfter(q, red.EventID); err == nil {
+		if id, ok := state[createTuple]; ok {
+			create = get(id)
+		}
+		if id, ok := state[plTuple]; ok {
+			power = get(id)
+		}
+	} else { // backfilled: we only know its auth events
+		for _, id := range sp.ev.AuthEvents {
+			if e := get(id); e != nil && e.StateKey != nil && *e.StateKey == "" {
+				switch e.Type {
+				case "m.room.create":
+					create = e
+				case "m.room.power_levels":
+					power = e
+				}
+			}
+		}
+	}
+	if !sp.group.Valid {
+		// its sender chose those auth events, maybe from before a demotion
+		now, err := loadPowerLevels(q, red.RoomID, create)
+		if err != nil || now.userLevel(red.Sender) < now.redact {
+			return false
+		}
+	}
+	r, _ := rulesFor(version)
+	if creatorsOf(r, create)[red.Sender] {
+		return true
+	}
+	if power == nil {
+		return create != nil && creatorOf(r, create) == red.Sender
+	}
+	pl := parsePowerLevels(power.Content)
+	return pl.userLevel(red.Sender) >= pl.redact
 }
 
 // fedEvent is a received event ready to store: checked format and signatures.
@@ -497,6 +640,14 @@ func (s *Server) persistTimelineEventRelay(tx *sql.Tx, version string, ev *Event
 	}
 	if relay {
 		if _, err := tx.Exec("UPDATE events SET relay = 1 WHERE event_id = ?", ev.EventID); err != nil {
+			return err
+		}
+	}
+	if ev.StateKey != nil && membershipOf(ev) == "join" && !s.isLocal(*ev.StateKey) {
+		// A new server is owed everything from here on, even if its user is
+		// removed again before the sender gets to look.
+		if _, err := tx.Exec("INSERT OR IGNORE INTO fed_destinations (server, last_stream, retry_at, backoff) VALUES (?,?,0,0)",
+			domainOf(*ev.StateKey), ev.Stream); err != nil {
 			return err
 		}
 	}
@@ -792,15 +943,7 @@ func (s *Server) backfill(ctx context.Context, roomID string, limit int) bool {
 	if !ok || !ri.federated || !s.cfg.Federation {
 		return false
 	}
-	var oldest string
-	if s.db.QueryRow("SELECT event_id FROM events WHERE room_id = ? AND hidden = 0 ORDER BY stream LIMIT 1", roomID).Scan(&oldest) != nil {
-		return false
-	}
-	e := pduGetter(s.db, nil)(oldest)
-	if e == nil {
-		return false
-	}
-	from := s.unknownEvents(e.PrevEvents)
+	from := s.historyGaps(roomID)
 	if len(from) == 0 {
 		return false // we have the room from its start
 	}
@@ -842,7 +985,25 @@ func (s *Server) backfill(ctx context.Context, roomID string, limit int) bool {
 			next := min(low.Int64, 0) - 1
 			get := pduGetter(tx, nil)
 			for _, fe := range evs {
-				if _, _, ok := haveEvent(tx, fe.ev.EventID); ok {
+				if known, _, ok := haveEvent(tx, fe.ev.EventID); ok && known != evOutlier {
+					continue
+				} else if ok {
+					// known as state so far; now it gets its place in the timeline
+					old, err := getEvent(tx, fe.ev.EventID)
+					if err != nil || old == nil {
+						return err
+					}
+					relID, relType := relationOf(old.Content)
+					if _, err := tx.Exec("UPDATE events SET stream = ?, hidden = 0, rel_event_id = ?, rel_type = ? WHERE event_id = ?",
+						next, nullStr(relID), nullStr(relType), old.EventID); err != nil {
+						return err
+					}
+					old.Stream = next
+					if err := applyStoredRedactions(tx, old, evVisible); err != nil {
+						return err
+					}
+					next--
+					stored = true
 					continue
 				}
 				hidden := evVisible
@@ -861,7 +1022,48 @@ func (s *Server) backfill(ctx context.Context, roomID string, limit int) bool {
 			log.Printf("federation: backfill: %v", err)
 			return false
 		}
-		return stored
+		if stored {
+			return true
+		}
 	}
 	return false
+}
+
+// historyGaps lists the events just before the history we have: the ancestors
+// of our oldest events that aren't in the timeline yet. Knowing an event as
+// state only (an outlier) doesn't count.
+func (s *Server) historyGaps(roomID string) []string {
+	rows, err := s.db.Query("SELECT event_id FROM events WHERE room_id = ? AND hidden = 0 ORDER BY stream LIMIT 5", roomID)
+	if err != nil {
+		return nil
+	}
+	var queue, gaps []string
+	for rows.Next() {
+		var id string
+		rows.Scan(&id)
+		queue = append(queue, id)
+	}
+	rows.Close()
+	get := pduGetter(s.db, nil)
+	seen := map[string]bool{}
+	for n := 0; len(queue) > 0 && n < 500 && len(gaps) < 20; n++ {
+		id := queue[0]
+		queue = queue[1:]
+		e := get(id)
+		if e == nil {
+			continue
+		}
+		for _, p := range e.PrevEvents {
+			if seen[p] {
+				continue
+			}
+			seen[p] = true
+			if hidden, _, ok := haveEvent(s.db, p); !ok || hidden == evOutlier {
+				gaps = append(gaps, p)
+			} else {
+				queue = append(queue, p)
+			}
+		}
+	}
+	return gaps
 }

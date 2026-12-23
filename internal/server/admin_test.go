@@ -329,3 +329,85 @@ func TestAdminSocket(t *testing.T) {
 		t.Fatal("failing command exited 0")
 	}
 }
+
+// An admin made by `renka adduser -admin`, a separate process, is invited to
+// the admin room without a restart.
+func TestNewAdminInvited(t *testing.T) {
+	s := adminServer(t)
+	if err := s.createUser("dora", "password123", true); err != nil {
+		t.Fatal(err)
+	}
+	notifyNewAdmin(s.cfg) // no server listening: nothing happens
+	const dora = "@dora:test.local"
+	if m, _ := getMembership(s.db, s.adminRoom(), dora); m != "" {
+		t.Fatalf("membership before = %q", m)
+	}
+	if err := s.startAdminSocket(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.stopAdminSocket()
+	notifyNewAdmin(s.cfg)
+	notifyNewAdmin(s.cfg)
+	if m, _ := getMembership(s.db, s.adminRoom(), dora); m != "invite" {
+		t.Fatalf("membership after = %q", m)
+	}
+	var n int
+	s.db.QueryRow("SELECT COUNT(*) FROM events WHERE room_id = ? AND type = 'm.room.member' AND state_key = ?", s.adminRoom(), dora).Scan(&n)
+	if n != 1 {
+		t.Fatalf("%d invites", n)
+	}
+}
+
+// A restart doesn't keep replies with a password from being redacted, and
+// nothing else is.
+func TestPasswordRedactedAfterRestart(t *testing.T) {
+	s := adminServer(t)
+	alice, at := addUser(t, s, "alice")
+	mustAdmin(t, s, "cli", "users make-admin alice")
+	if st, b := do(t, s.routes(), "POST", "/_matrix/client/v3/join/"+s.adminRoom(), at, map[string]any{}); st != 200 {
+		t.Fatalf("join: %d %v", st, b)
+	}
+	s.passwordRedactDelay = 10 * time.Minute
+	send := func(sender, body string, age time.Duration) string {
+		ev := s.newEvent(s.adminRoom(), sender, "m.room.message", nil, map[string]any{"msgtype": "m.notice", "body": body})
+		ev.OriginTS = nowMS() - age.Milliseconds()
+		if err := s.write(func(tx *sql.Tx) error { return s.storeEvent(tx, ev) }); err != nil {
+			t.Fatal(err)
+		}
+		return ev.EventID
+	}
+	reply := "created @x:test.local\npassword: hunter22\n" + passwordNote("@alice:test.local")
+	old := send(s.botID(), reply, 11*time.Minute)
+	soon := send(s.botID(), reply, 10*time.Minute-2*time.Second)
+	fresh := send(s.botID(), reply, time.Minute)
+	help := send(s.botID(), adminHelp(), time.Hour)
+	user := send(alice, reply, time.Hour)
+	redacted := func(id string) bool {
+		var body sql.NullString
+		if err := s.db.QueryRow("SELECT json_extract(content, '$.body') FROM events WHERE event_id = ?", id).Scan(&body); err != nil {
+			t.Fatal(err)
+		}
+		return !body.Valid
+	}
+	waitFor := func(id string) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); !redacted(id); time.Sleep(20 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal("not redacted")
+			}
+		}
+	}
+	if err := s.ensureAdminRoom(); err != nil { // as on start
+		t.Fatal(err)
+	}
+	waitFor(old)
+	if redacted(soon) {
+		t.Fatal("redacted before its time")
+	}
+	waitFor(soon)
+	for name, id := range map[string]string{"fresh reply": fresh, "help": help, "user's message": user} {
+		if redacted(id) {
+			t.Errorf("%s was redacted", name)
+		}
+	}
+}

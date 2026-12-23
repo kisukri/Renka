@@ -282,8 +282,27 @@ func (s *Server) typingReaper() {
 	}
 }
 
+// receiptMovesBack: the user has already read past eventID, and only a slower
+// device is catching up.
+func receiptMovesBack(q querier, roomID, uid, typ, eventID string) bool {
+	return movesBack(q, "SELECT event_id FROM receipts WHERE room_id = ? AND user_id = ? AND type = ?", eventID, roomID, uid, typ)
+}
+
+// movesBack: eventID comes before the event that query finds. False if we
+// don't know either of them.
+func movesBack(q querier, query, eventID string, args ...any) bool {
+	var back bool
+	q.QueryRow(`SELECT n.stream < o.stream FROM events n, events o WHERE n.event_id = ? AND o.room_id = n.room_id
+		AND o.event_id = (`+query+")", append([]any{eventID}, args...)...).Scan(&back)
+	return back
+}
+
 func (s *Server) setReceipt(tx *sql.Tx, roomID, uid, typ, eventID string) error {
 	if typ == "m.fully_read" {
+		if movesBack(tx, `SELECT json_extract(content, '$.event_id') FROM account_data
+			WHERE room_id = ? AND user_id = ? AND type = ?`, eventID, roomID, uid, typ) {
+			return nil
+		}
 		b, _ := json.Marshal(map[string]any{"event_id": eventID})
 		return s.setAccountData(tx, uid, roomID, "m.fully_read", b)
 	}
@@ -293,6 +312,9 @@ func (s *Server) setReceipt(tx *sql.Tx, roomID, uid, typ, eventID string) error 
 	var x int
 	if tx.QueryRow("SELECT 1 FROM events WHERE event_id = ? AND room_id = ?", eventID, roomID).Scan(&x) != nil {
 		return errNotFound("event not found")
+	}
+	if receiptMovesBack(tx, roomID, uid, typ, eventID) {
+		return nil
 	}
 	_, err := tx.Exec(`INSERT OR REPLACE INTO receipts (room_id, user_id, type, event_id, ts, stream) VALUES (?,?,?,?,?,?)`,
 		roomID, uid, typ, eventID, nowMS(), s.nextFor(change{room: roomID}))

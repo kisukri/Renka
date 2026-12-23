@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -35,6 +36,7 @@ CREATE TABLE IF NOT EXISTS events (
   rel_event_id TEXT, rel_type TEXT);
 CREATE INDEX IF NOT EXISTS events_room ON events (room_id, stream);
 CREATE INDEX IF NOT EXISTS events_rel ON events (rel_event_id, rel_type) WHERE rel_event_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS events_redacts ON events (json_extract(content, '$.redacts')) WHERE type = 'm.room.redaction';
 CREATE INDEX IF NOT EXISTS events_state ON events (room_id, type, state_key, stream) WHERE state_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS room_state (
   room_id TEXT NOT NULL, type TEXT NOT NULL, state_key TEXT NOT NULL, event_id TEXT NOT NULL,
@@ -55,6 +57,7 @@ CREATE TABLE IF NOT EXISTS txns (
 CREATE TABLE IF NOT EXISTS receipts (
   room_id TEXT NOT NULL, user_id TEXT NOT NULL, type TEXT NOT NULL, event_id TEXT NOT NULL,
   ts INTEGER NOT NULL, stream INTEGER NOT NULL, PRIMARY KEY (room_id, user_id, type));
+CREATE INDEX IF NOT EXISTS receipts_stream ON receipts (stream);
 CREATE TABLE IF NOT EXISTS device_keys (
   user_id TEXT NOT NULL, device_id TEXT NOT NULL, keys TEXT NOT NULL, PRIMARY KEY (user_id, device_id));
 CREATE TABLE IF NOT EXISTS one_time_keys (
@@ -140,10 +143,14 @@ type Server struct {
 	// push notifications (push.go)
 	pushQ          chan pushJob
 	pushSem        chan struct{}
+	pushRetrying   atomic.Int64 // pushes waiting to be retried
 	pushClient     *http.Client
 	pushMu         sync.Mutex
 	lastBadge      map[string]int // app\x00pushkey -> unread count last sent
 	pushDropLogged time.Time
+
+	unreadMu sync.Mutex
+	unread   map[string]unreadCount // by user and room (sync.go)
 
 	// federation (federation.go)
 	fedKey             signingKey
@@ -395,11 +402,7 @@ func (s *Server) waitCh() chan struct{} {
 }
 
 // landingPage is served at "/" so you can see the server is up.
-// The name comes from 連歌 (renga): linked verse, people taking turns adding lines.
-const landingPage = `renka wa ikiteimasu.
-(Renka は生きています — renka is alive)
-
-kimi ga ikku, boku ga tsugu — you add a line, I add the next.
+const landingPage = `Renka は生きています — renka is alive
 
 a matrix homeserver, not a web page.
 point a matrix client here: __BASE__
@@ -448,6 +451,10 @@ func (s *Server) wrap(h handler, needAuth bool) http.HandlerFunc {
 			if err == nil {
 				u.Admin = admin == 1
 				sess = &u
+			} else if needAuth && !errors.Is(err, sql.ErrNoRows) {
+				// a database problem must not look like a dead token: clients log out on that
+				writeErr(w, fmt.Errorf("token lookup: %w", err))
+				return
 			} else if needAuth {
 				writeErr(w, &apiError{Status: 401, Code: "M_UNKNOWN_TOKEN", Msg: "unknown or expired access token",
 					Extra: map[string]any{"soft_logout": false}})
@@ -572,6 +579,7 @@ func (s *Server) routes() http.Handler {
 		return map[string]any{}, nil
 	})
 	A("POST "+c+"/rooms/{roomId}/kick", s.hKick)
+	A("POST "+c+"/rooms/{roomId}/upgrade", s.hUpgradeRoom)
 	A("POST "+c+"/rooms/{roomId}/ban", s.hBan)
 	A("POST "+c+"/rooms/{roomId}/unban", s.hUnban)
 	A("PUT "+c+"/rooms/{roomId}/send/{type}/{txnId}", s.hSend)

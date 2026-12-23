@@ -831,7 +831,7 @@ func (s *Server) ssRoom(sess *Session, c *ssCand, cfg *ssCfg, sent ssSent, since
 		return nil, nil, sent, false, err
 	}
 
-	s.bundle(evs, uid)
+	s.bundle(evs, uid, upper)
 	prevBatch := tok(upper)
 	if len(evs) > 0 {
 		prevBatch = tok(evs[0].Stream - 1)

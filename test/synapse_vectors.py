@@ -3,8 +3,12 @@
     pip install matrix-synapse==1.163.2
     python test/synapse_vectors.py internal/server/testdata/synapse_vectors.json.gz
 
+and, with matrix-synapse 1.167.1, room version 12:
+
+    python test/synapse_vectors.py internal/server/testdata/synapse_vectors_v12.json.gz 12
+
 auth: Synapse's allow/deny verdict and auth event types for random room
-      states and events (room versions 10 and 11)
+      states and events (room versions 10 and 11, or those named)
 pdu:  redacted form, content hash, signature and event ID of random events
 The output is deterministic for a given Synapse version (fixed seeds/keys).
 """
@@ -13,12 +17,24 @@ from synapse.api.room_versions import KNOWN_ROOM_VERSIONS
 from synapse.events import make_event_from_dict
 from synapse import event_auth
 from synapse.crypto.event_signing import add_hashes_and_signatures
-from synapse.synapse_rust.events import redact_event_dict
+try:
+    from synapse.synapse_rust.events import redact_event_dict
+except ImportError:  # newer Synapse
+    from synapse.events.utils import prune_event
+    def redact_event_dict(rv, d):
+        d.setdefault("hashes", {})
+        d.setdefault("signatures", {})
+        red = prune_event(make_event_from_dict(d, rv)).get_dict()
+        for k in ("hashes", "signatures", "unsigned"):
+            if red.get(k) == {}:
+                del red[k]
+        return red
 from signedjson.key import decode_signing_key_base64
 from signedjson.sign import sign_json
 from unpaddedbase64 import encode_base64
 
 rng = random.Random(20261026)
+VERSIONS = sys.argv[2:] or ["10", "11"]
 SEED = base64.b64encode(bytes(range(32))).decode().rstrip("=")
 SERVER_KEY = decode_signing_key_base64("ed25519", "a_test", SEED)
 IS_KEY = decode_signing_key_base64("ed25519", "0", base64.b64encode(bytes(range(32, 64))).decode().rstrip("="))
@@ -28,11 +44,16 @@ USERS = ["@a:x", "@b:x", "@c:x", "@d:x", "@e:y"]
 ROOM = "!r:x"
 counter = [0]
 
-def mk(rv, typ, sk, sender, content, prev=None, room=ROOM):
+def mk(rv, typ, sk, sender, content, prev=None, room=""):
     counter[0] += 1
+    room = room or ROOM
+    if rv.identifier == "12" and prev == [] and typ == "m.room.create":
+        room = None  # the room ID comes from this event
     d = {"type": typ, "sender": sender, "room_id": room, "content": content,
-         "auth_events": [], "prev_events": prev or ["$p%d" % counter[0]], "depth": 5,
+         "auth_events": [], "prev_events": [] if room is None else prev or ["$p%d" % counter[0]], "depth": 5,
          "origin_server_ts": counter[0], "hashes": {"sha256": "x"}, "signatures": {}}
+    if room is None:
+        del d["room_id"]
     if sk is not None:
         d["state_key"] = sk
     return make_event_from_dict(d, rv)
@@ -58,6 +79,13 @@ def rand_pl():
              "m.room.redaction", "m.room.third_party_invite"], k=rng.randint(0, 3))}
     if rng.random() < 0.3:
         pl["notifications"] = {"room": rng.choice([0, 50, 100])}
+    return pl
+
+def no_creators(pl, create):
+    # v12 refuses creators in users: usually leave them out
+    if create.room_version.identifier == "12" and isinstance(pl.get("users"), dict) and rng.random() < 0.8:
+        for u in [create.sender, *create.content.get("additional_creators", [])]:
+            pl["users"].pop(u, None)
     return pl
 
 def mutate_pl(pl):
@@ -107,11 +135,16 @@ def gen_state(rv, ver):
         cc["creator"] = creator if rng.random() < 0.9 else "@b:x"
     if rng.random() < 0.15:
         cc["m.federate"] = rng.choice([False, True, "yes", 0])
+    if ver == "12" and rng.random() < 0.5:
+        cc["additional_creators"] = rng.sample(USERS, k=rng.randint(0, 3))
     create = mk(rv, "m.room.create", "", creator, cc, prev=[])
     state.append(create)
+    global ROOM
+    if ver == "12":
+        ROOM = create.room_id
     pl = None
     if rng.random() < 0.75:
-        pl = rand_pl()
+        pl = no_creators(rand_pl(), create)
         state.append(mk(rv, "m.room.power_levels", "", creator, pl))
     if rng.random() < 0.85:
         jr = rng.choice(["public", "invite", "knock", "restricted", "knock_restricted", "private", 123, None])
@@ -160,7 +193,7 @@ def gen_event(rv, ver, state, create, pl, toks):
             prev = [create.event_id]
         return mk(rv, "m.room.member", target, sender, c, prev=prev)
     if r < 0.75:
-        return mk(rv, "m.room.power_levels", "", sender, mutate_pl(pl))
+        return mk(rv, "m.room.power_levels", "", sender, no_creators(mutate_pl(pl), create))
     choice = rng.choice(["msg", "name", "userstate", "tpi", "redaction", "custom_state"])
     if choice == "msg":
         return mk(rv, "m.room.message", None, sender, {"body": "hi", "msgtype": "m.text"})
@@ -171,7 +204,7 @@ def gen_event(rv, ver, state, create, pl, toks):
     if choice == "tpi":
         return mk(rv, "m.room.third_party_invite", "t1", sender, {"public_key": IS_PUB})
     if choice == "redaction":
-        c = {"redacts": "$x"} if ver == "11" else {}
+        c = {"redacts": "$x"} if ver != "10" else {}
         return mk(rv, "m.room.redaction", None, sender, c)
     return mk(rv, "x.custom", "k", sender, {"a": 1})
 
@@ -189,7 +222,7 @@ def check(rv, ev, state):
 
 auth_cases = {"states": [], "cases": []}
 for i in range(260):
-    ver = rng.choice(["10", "11"])
+    ver = rng.choice(VERSIONS)
     rv = KNOWN_ROOM_VERSIONS[ver]
     state, create, pl, toks = gen_state(rv, ver)
     si = len(auth_cases["states"])
@@ -201,11 +234,13 @@ for i in range(260):
                                     "types": types, "why": why})
 # create events
 for i in range(60):
-    ver = rng.choice(["10", "11"])
+    ver = rng.choice(VERSIONS)
     rv = KNOWN_ROOM_VERSIONS[ver]
     c = {}
     if rng.random() < 0.9:
         c["room_version"] = rng.choice(["10", "11", "1", "99", 10])
+    if ver == "12" and rng.random() < 0.7:
+        c["additional_creators"] = rng.choice([[], ["@b:x"], ["@b:x", "@" + "u" * 260 + ":x"], ["b"], "@b:x", None, [5], {"@b:x": 1}])
     if rng.random() < 0.7:
         c["creator"] = "@a:x"
     room = rng.choice(["!r:x", "!r:y"])
@@ -219,6 +254,8 @@ for i in range(60):
         # mk() uses a placeholder when prev is empty; rebuild with none
         d = {"type": "m.room.create", "state_key": "", "sender": "@a:x", "room_id": room, "content": c,
              "auth_events": [], "prev_events": [], "depth": 1, "origin_server_ts": 1, "hashes": {"sha256": "x"}, "signatures": {}}
+        if ver == "12":
+            del d["room_id"]
         ev = make_event_from_dict(d, rv)
     ok, types, why = check(rv, ev, [])
     auth_cases["states"].append({"v": ver, "events": []})
@@ -246,7 +283,7 @@ KEYS = {"m.room.member": ["membership", "join_authorised_via_users_server", "dis
         "m.room.redaction": ["redacts", "reason"],
         "m.room.aliases": ["aliases", "x"]}
 for i in range(240):
-    ver = rng.choice(["10", "11"])
+    ver = rng.choice(VERSIONS)
     rv = KNOWN_ROOM_VERSIONS[ver]
     typ = rng.choice(TYPES)
     content = {}
@@ -259,6 +296,9 @@ for i in range(240):
          "origin_server_ts": rng.randint(0, 2**45)}
     if typ != "m.room.message" or rng.random() < 0.2:
         d["state_key"] = rng.choice(["", "@a:test.server", "x"])
+    if ver == "12" and typ == "m.room.create":
+        del d["room_id"]
+        d["state_key"] = ""
     for extra in ["origin", "membership", "prev_state", "redacts", "unsigned", "zzz"]:
         if rng.random() < 0.15:
             d[extra] = {"unsigned": {"age_ts": 5, "replaces_state": "$r", "foo": 1}, "prev_state": [],
@@ -277,12 +317,14 @@ fixed = [("m.room.member", {"membership": "join", "third_party_invite": t}) for 
 fixed += [("m.room.create", {"creator": "@a:test.server", "room_version": "11", "m.federate": False, "x": {"y": [1]}}),
           ("m.room.redaction", {"redacts": "$e", "reason": "r"}),
           ("m.room.power_levels", {"invite": 5, "ban": 1, "notifications": {"room": 1}, "historical": 100})]
-for ver in ["10", "11"]:
+for ver in VERSIONS:
     rv = KNOWN_ROOM_VERSIONS[ver]
     for typ, content in fixed:
         d = {"type": typ, "sender": "@a:test.server", "room_id": "!r:test.server", "content": content, "state_key": "",
              "auth_events": ["$a"], "prev_events": ["$p"], "depth": 3, "origin_server_ts": 1, "redacts": "$e",
              "origin": "test.server", "membership": "join", "prev_state": [], "unsigned": {"age_ts": 1, "x": 2}}
+        if ver == "12" and typ == "m.room.create":
+            del d["room_id"]
         inp = copy.deepcopy(d)
         red = redact_event_dict(rv, copy.deepcopy(d))
         signed = copy.deepcopy(d)

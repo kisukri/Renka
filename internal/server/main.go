@@ -40,6 +40,7 @@ type Config struct {
 	TrustedKeyServers []string
 	// RemoteMediaCacheBytes caps the copies of other servers' files (0 = no cap).
 	RemoteMediaCacheBytes int64
+	DefaultRoomVersion    string // for new rooms that don't ask for a version
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -52,6 +53,7 @@ func loadConfig(path string) (*Config, error) {
 		Push:                  true,
 		TrustedKeyServers:     []string{"matrix.org"},
 		RemoteMediaCacheBytes: 1024 << 20,
+		DefaultRoomVersion:    "12",
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -147,6 +149,11 @@ func loadConfig(path string) (*Config, error) {
 				return nil, bad("expected a whole number of MB (0 = no limit)")
 			}
 			c.RemoteMediaCacheBytes = num << 20
+		case "default_room_version":
+			if _, ok := rulesFor(v); !ok {
+				return nil, bad("expected one of " + strings.Join(supportedRoomVersions, ", "))
+			}
+			c.DefaultRoomVersion = v
 		case "media_quota_mb":
 			if numErr != nil || num < 0 || num > 100_000_000 {
 				return nil, bad("expected a whole number of MB (0 = unlimited)")
@@ -348,6 +355,9 @@ func cmdUser(cmd string, args []string) {
 	if cmd == "adduser" {
 		if err := s.createUser(strings.ToLower(*name), *pass, *admin); err != nil {
 			log.Fatal(err)
+		}
+		if *admin {
+			notifyNewAdmin(cfg)
 		}
 		fmt.Println("created", uid)
 		return

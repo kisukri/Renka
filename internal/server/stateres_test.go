@@ -4,13 +4,20 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"os"
+	"slices"
 	"testing"
 )
 
 // testdata/stateres_vectors.json.gz: forked rooms resolved by Synapse's
 // state resolution v2 (test/stateres_vectors.py).
 func TestStateResolutionMatchesSynapse(t *testing.T) {
-	f, err := os.Open("testdata/stateres_vectors.json.gz")
+	for _, file := range []string{"stateres_vectors", "stateres_vectors_v12"} {
+		t.Run(file, func(t *testing.T) { checkStateResolution(t, file) })
+	}
+}
+
+func checkStateResolution(t *testing.T, file string) {
+	f, err := os.Open("testdata/" + file + ".json.gz")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,6 +56,9 @@ func TestStateResolutionMatchesSynapse(t *testing.T) {
 		for _, e := range c.Events {
 			ev := e.event()
 			ev.AuthEvents, ev.PrevEvents, ev.OriginTS, ev.Depth = e.AuthEvents, e.PrevEvents, e.TS, e.Depth
+			if c.RoomVersion == "12" && e.Type != "m.room.create" && !slices.Contains(e.AuthEvents, createIDOf(e.RoomID)) {
+				t.Fatalf("%s doesn't have its create event", e.EventID)
+			}
 			events[ev.EventID] = ev
 		}
 		get := func(id string) *Event { return events[id] }

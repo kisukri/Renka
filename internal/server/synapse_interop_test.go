@@ -68,7 +68,7 @@ func TestSynapseInterop(t *testing.T) {
 	alice := fedUser{s, h, aid, at}
 	sam := synapseUser(t, synURL, "sam"+strings.ToLower(randString(6)))
 
-	for _, ver := range []string{"10", "11"} {
+	for _, ver := range supportedRoomVersions {
 		t.Run("synapse room v"+ver, func(t *testing.T) {
 			_, res := sam.call(t, "POST", "/createRoom", map[string]any{"preset": "public_chat", "room_version": ver, "name": "syn " + ver})
 			room := res["room_id"].(string)
@@ -94,8 +94,13 @@ func TestSynapseInterop(t *testing.T) {
 			waitFor(t, "kick on renka", func() bool { m, _ := getMembership(s.db, room, aid); return m == "leave" })
 		})
 		t.Run("fork with synapse v"+ver, func(t *testing.T) {
+			users, demoted := map[string]any{sam.id: 100, aid: 50}, map[string]any{sam.id: 100}
+			if ver == "12" { // the creator has no level
+				delete(users, sam.id)
+				delete(demoted, sam.id)
+			}
 			_, res := sam.call(t, "POST", "/createRoom", map[string]any{"preset": "public_chat", "room_version": ver,
-				"power_level_content_override": map[string]any{"users": map[string]any{sam.id: 100, aid: 50}}})
+				"power_level_content_override": map[string]any{"users": users}})
 			room := res["room_id"].(string)
 			if code, res := alice.do(t, "POST", "/_matrix/client/v3/join/"+room+"?server_name="+url.QueryEscape(synName), map[string]any{}); code != 200 {
 				t.Fatalf("join: %d %v", code, res)
@@ -103,7 +108,7 @@ func TestSynapseInterop(t *testing.T) {
 			// cut the link both ways, then change things on each side
 			s.fedRefuseTxns.Store(true)
 			pauseTo(s, synName)
-			sam.call(t, "PUT", "/rooms/"+url.PathEscape(room)+"/state/m.room.power_levels/", map[string]any{"users": map[string]any{sam.id: 100}})
+			sam.call(t, "PUT", "/rooms/"+url.PathEscape(room)+"/state/m.room.power_levels/", map[string]any{"users": demoted})
 			if code, res := alice.do(t, "PUT", "/_matrix/client/v3/rooms/"+room+"/state/m.room.topic/", map[string]any{"topic": "alice in the fork"}); code != 200 {
 				t.Fatalf("alice's topic: %d %v", code, res)
 			}
@@ -190,7 +195,9 @@ func TestSynapseInterop(t *testing.T) {
 				"algorithms": []string{"m.olm.v1.curve25519-aes-sha2"}, "keys": map[string]any{"curve25519:" + adev: "alice-new-" + ver, "ed25519:" + adev: "ed-" + adev},
 				"signatures": map[string]any{aid: map[string]any{"ed25519:" + adev: "sig3"}}}})
 			waitFor(t, "device list change from renka", func() bool {
-				_, sy := sam.call(t, "GET", "/sync?timeout=0&since="+url.QueryEscape(samSince)+"&filter="+f0, nil)
+				// a new filter each time: Synapse caches answers to identical requests
+				f := url.QueryEscape(`{"room":{"timeline":{"limit":` + strconv.Itoa(1+int(time.Now().UnixNano()%100000)) + `}}}`)
+				_, sy := sam.call(t, "GET", "/sync?timeout=0&since="+url.QueryEscape(samSince)+"&filter="+f, nil)
 				dl, _ := sy["device_lists"].(map[string]any)
 				ch, _ := dl["changed"].([]any)
 				for _, u := range ch {
@@ -296,6 +303,86 @@ func TestSynapseInterop(t *testing.T) {
 			compareWithSynapse(t, s, sam, room)
 		})
 	}
+	t.Run("invited by synapse v12", func(t *testing.T) {
+		// alice becomes a creator, so nobody can kick her or change her level
+		_, res := sam.call(t, "POST", "/createRoom", map[string]any{"preset": "trusted_private_chat", "room_version": "12", "invite": []string{aid}})
+		room, _ := res["room_id"].(string)
+		if !isHashRoomID(room) {
+			t.Fatal(res)
+		}
+		waitFor(t, "invite on renka", func() bool { return s.hasRemoteInvite(room) })
+		if code, res := alice.do(t, "POST", "/_matrix/client/v3/join/"+room, map[string]any{}); code != 200 {
+			t.Fatalf("join: %d %v", code, res)
+		}
+		if code, res := alice.do(t, "PUT", "/_matrix/client/v3/rooms/"+room+"/state/m.room.power_levels/", map[string]any{"ban": 77}); code != 200 {
+			t.Fatalf("a creator changing the power levels: %d %v", code, res)
+		}
+		waitFor(t, "power levels on Synapse", func() bool {
+			_, st := sam.call(t, "GET", "/rooms/"+room+"/state/m.room.power_levels/", nil)
+			return st["ban"] == float64(77)
+		})
+		if _, res := sam.call(t, "POST", "/rooms/"+room+"/kick", map[string]any{"user_id": aid}); res["errcode"] == nil {
+			t.Error("a creator was kicked")
+		}
+		compareWithSynapse(t, s, sam, room)
+	})
+	t.Run("upgraded rooms", func(t *testing.T) {
+		// by renka: sam follows
+		_, res := alice.do(t, "POST", "/_matrix/client/v3/createRoom", map[string]any{"preset": "public_chat", "room_version": "10", "name": "old"})
+		old := res["room_id"].(string)
+		if _, res := sam.call(t, "POST", "/join/"+url.PathEscape(old)+"?via=127.0.0.1:8449", map[string]any{}); res["errcode"] != nil {
+			t.Fatal(res)
+		}
+		room := upgrade(t, alice, old, "12", nil)
+		waitFor(t, "tombstone on Synapse", func() bool {
+			_, st := sam.call(t, "GET", "/rooms/"+old+"/state/m.room.tombstone/", nil)
+			return st["replacement_room"] == room
+		})
+		compareWithSynapse(t, s, sam, old)
+		if _, res := sam.call(t, "POST", "/join/"+url.PathEscape(room)+"?via=127.0.0.1:8449", map[string]any{}); res["errcode"] != nil {
+			t.Fatalf("sam following: %v", res)
+		}
+		ms := sam.send(t, room, "moved")
+		waitFor(t, "sam's message in the new room", func() bool { return hasEvent(s, ms) })
+		compareWithSynapse(t, s, sam, room)
+
+		// by Synapse: alice follows, and keeps her tag
+		_, res = sam.call(t, "POST", "/createRoom", map[string]any{"preset": "public_chat", "room_version": "11"})
+		old = res["room_id"].(string)
+		if code, res := alice.do(t, "POST", "/_matrix/client/v3/join/"+old+"?via="+synName, map[string]any{}); code != 200 {
+			t.Fatal(res)
+		}
+		alice.do(t, "PUT", "/_matrix/client/v3/user/"+aid+"/rooms/"+old+"/account_data/m.tag", map[string]any{"tags": map[string]any{"u.x": map[string]any{}}})
+		_, res = sam.call(t, "POST", "/rooms/"+old+"/upgrade", map[string]any{"new_version": "12"})
+		room, _ = res["replacement_room"].(string)
+		waitFor(t, "tombstone on renka", func() bool {
+			return room != "" && stateString(s.db, old, "m.room.tombstone", "", "replacement_room") == room
+		})
+		if code, res := alice.do(t, "POST", "/_matrix/client/v3/join/"+room+"?via="+synName, map[string]any{}); code != 200 {
+			t.Fatalf("alice following: %d %v", code, res)
+		}
+		if code, _ := alice.do(t, "GET", "/_matrix/client/v3/user/"+aid+"/rooms/"+room+"/account_data/m.tag", nil); code != 200 {
+			t.Error("alice's tag didn't follow")
+		}
+		compareWithSynapse(t, s, sam, room)
+	})
+	t.Run("creators in a renka room v12", func(t *testing.T) {
+		_, res := alice.do(t, "POST", "/_matrix/client/v3/createRoom", map[string]any{"preset": "trusted_private_chat", "room_version": "12", "invite": []string{sam.id}})
+		room := res["room_id"].(string)
+		waitFor(t, "invite on Synapse", func() bool { return sam.invited(room) })
+		if _, res := sam.call(t, "POST", "/join/"+url.PathEscape(room), map[string]any{}); res["errcode"] != nil {
+			t.Fatal(res)
+		}
+		ma := alice.send(t, room, "redact me")
+		waitFor(t, "message on Synapse", func() bool { return sam.hasEvent(room, ma) })
+		if _, res := sam.call(t, "PUT", "/rooms/"+room+"/redact/"+url.PathEscape(ma)+"/r1", map[string]any{}); res["errcode"] != nil {
+			t.Fatal(res)
+		}
+		waitFor(t, "a creator's redaction on renka", func() bool { e, _ := getEvent(s.db, ma); return string(e.Content) == "{}" })
+		sam.call(t, "PUT", "/rooms/"+room+"/state/m.room.name/", map[string]any{"name": "sam's"})
+		waitFor(t, "a creator's name on renka", func() bool { return stateString(s.db, room, "m.room.name", "", "name") == "sam's" })
+		compareWithSynapse(t, s, sam, room)
+	})
 }
 
 type synUser struct {

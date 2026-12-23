@@ -1,6 +1,6 @@
-# Renka の設定。各項目の説明は README の「設定」を見てください。
+# 各項目の説明は README の「設定」を参照してください。
 
-# server_name はドメインだけ（あとから変えない）、public_base_url は https:// から
+# server_name はドメインのみを指定し、あとから変更しないでください。public_base_url には https:// で始まる URL を指定してください。
 server_name = matrix.example.com
 public_base_url = https://matrix.example.com
 listen = 127.0.0.1:8008
@@ -22,4 +22,5 @@ federation = false
 
 search_all_users = false
 memory_limit_mb = 64
+# default_room_version = 12
 trust_proxy = true

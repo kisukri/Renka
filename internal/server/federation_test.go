@@ -258,7 +258,7 @@ func fedServers(t *testing.T, n int) ([]*Server, []http.Handler) {
 		dir := t.TempDir()
 		cfg := &Config{ServerName: ln.Addr().String(), PublicBaseURL: "https://" + ln.Addr().String(),
 			Database: filepath.Join(dir, "t.db"), MediaDir: filepath.Join(dir, "m"), MaxUploadBytes: 1 << 20,
-			Registration: true, Federation: true, FederationAllowPrivate: true}
+			Registration: true, Federation: true, FederationAllowPrivate: true, DefaultRoomVersion: "10"}
 		s, err := newServer(cfg)
 		if err != nil {
 			t.Fatal(err)

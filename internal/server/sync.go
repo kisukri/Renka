@@ -115,25 +115,87 @@ func (s *Server) hSync(w http.ResponseWriter, r *http.Request, sess *Session) (a
 	}
 }
 
+// unreadCount is what unreadCounts found last time, to go on from.
+type unreadCount struct {
+	from, upTo, rules int64 // rules: when the user's push rules last changed
+	notif, highlight  int
+}
+
+const (
+	maxUnreadCache = 20000 // user/room pairs
+	unreadBatch    = 500
+)
+
 // unreadCounts returns (notifications, highlights) since the user's read
-// receipt or join. Edits and notices don't count. Used by /sync and push
-// badges so they agree.
+// receipt or join, going by their push rules. Edits and notices don't count.
+// Used by /sync and push badges so they agree.
 func (s *Server) unreadCounts(q querier, roomID, uid string, joinedAt, upTo int64) (int, int) {
 	var readUpTo sql.NullInt64
 	q.QueryRow(`SELECT MAX(e.stream) FROM receipts r JOIN events e ON e.event_id = r.event_id
 		WHERE r.room_id = ? AND r.user_id = ? AND r.type IN ('m.read', 'm.read.private')`, roomID, uid).Scan(&readUpTo)
-	from := joinedAt
-	if readUpTo.Valid && readUpTo.Int64 > from {
-		from = readUpTo.Int64
+	n := unreadCount{from: joinedAt}
+	if readUpTo.Valid && readUpTo.Int64 > n.from {
+		n.from = readUpTo.Int64
 	}
-	var notif, highlight int
-	q.QueryRow(`SELECT COUNT(*), COALESCE(SUM(instr(content, ?) > 0), 0) FROM events
-		WHERE room_id = ? AND hidden = 0 AND stream > ? AND stream <= ? AND sender != ? AND redacted_because IS NULL
-		AND type IN ('m.room.message', 'm.room.encrypted', 'm.sticker')
-		AND COALESCE(rel_type, '') != 'm.replace'
-		AND NOT (type = 'm.room.message' AND json_extract(content, '$.msgtype') = 'm.notice')`,
-		`"`+uid+`"`, roomID, from, upTo, uid).Scan(&notif, &highlight)
-	return notif, highlight
+	n.upTo = n.from
+	q.QueryRow("SELECT stream FROM account_data WHERE user_id = ? AND room_id = '' AND type = 'm.push_rules'", uid).Scan(&n.rules)
+
+	// Only look at what's new since last time, unless something counted then
+	// may have been redacted.
+	key := uid + "\n" + roomID
+	s.unreadMu.Lock()
+	old, ok := s.unread[key]
+	s.unreadMu.Unlock()
+	if ok && old.from == n.from && old.rules == n.rules && old.upTo <= upTo {
+		var x int
+		if q.QueryRow("SELECT 1 FROM events WHERE room_id = ? AND stream > ? AND stream <= ? AND type = 'm.room.redaction' LIMIT 1",
+			roomID, old.upTo, upTo).Scan(&x) == sql.ErrNoRows {
+			n = old
+		}
+	}
+
+	var room *pushRoom
+	var rules *pushRuleSet
+	var name string
+	for {
+		evs, err := queryEvents(q, "SELECT "+evCols+` FROM events
+			WHERE room_id = ? AND hidden = 0 AND stream > ? AND stream <= ? AND sender != ? AND redacted_because IS NULL
+			AND type IN ('m.room.message', 'm.room.encrypted', 'm.sticker')
+			AND COALESCE(rel_type, '') != 'm.replace'
+			AND NOT (type = 'm.room.message' AND COALESCE(json_extract(content, '$.msgtype'), '') = 'm.notice')
+			ORDER BY stream LIMIT ?`, roomID, n.upTo, upTo, uid, unreadBatch)
+		if err != nil {
+			return n.notif, n.highlight // and don't remember it
+		}
+		if len(evs) > 0 && room == nil {
+			room, rules = loadPushRoom(q, roomID), loadPushRules(q, uid)
+			name = stateString(q, roomID, "m.room.member", uid, "displayname")
+		}
+		for _, ev := range evs {
+			n.upTo = ev.Stream
+			actions := pushActions(rules, room.env(ev, uid, name))
+			if actions == nil && ev.Type == "m.sticker" {
+				actions = []any{"notify"} // the default rules don't mention them
+			}
+			if notify, tweaks := notifyTweaks(actions); notify {
+				n.notif++
+				if tweaks["highlight"] == true {
+					n.highlight++
+				}
+			}
+		}
+		if len(evs) < unreadBatch {
+			break
+		}
+	}
+	n.upTo = max(n.upTo, upTo)
+	s.unreadMu.Lock()
+	if s.unread == nil || len(s.unread) >= maxUnreadCache {
+		s.unread = map[string]unreadCount{}
+	}
+	s.unread[key] = n
+	s.unreadMu.Unlock()
+	return n.notif, n.highlight
 }
 
 // joinStream is where the user last became joined (profile changes don't count).
@@ -168,7 +230,17 @@ func (s *Server) buildSync(sess *Session, since, cur int64, fullState bool, limi
 	join, invite, leave := map[string]any{}, map[string]any{}, map[string]any{}
 	for _, m := range mems {
 		if m.stream > cur {
-			continue // changed after this sync's snapshot; picked up next time
+			// Changed after this sync's snapshot, which the next one picks up.
+			// But if the user was already joined (say it's a profile change),
+			// what came before the change must go out now or it never does.
+			ev, err := stateEventAt(s.db, m.room, "m.room.member", uid, cur)
+			if err != nil {
+				return nil, false, err
+			}
+			if ev == nil || membershipOf(ev) != "join" {
+				continue
+			}
+			m.membership, m.stream = "join", ev.Stream
 		}
 		switch m.membership {
 		case "join":
@@ -416,7 +488,7 @@ func (s *Server) syncJoinedRoom(sess *Session, m membershipRow, since, cur int64
 	if len(evs) > 0 {
 		prevBatch = tok(evs[0].Stream - 1)
 	}
-	s.bundle(evs, uid)
+	s.bundle(evs, uid, cur)
 	return map[string]any{
 		"timeline": map[string]any{
 			"events": renderEvents(evs, uid, sess.DeviceID, false), "limited": limited, "prev_batch": prevBatch,
@@ -430,6 +502,10 @@ func (s *Server) syncJoinedRoom(sess *Session, m membershipRow, since, cur int64
 		},
 	}, true, nil
 }
+
+// previewState are the state events (with an empty key) in a room preview.
+var previewState = []string{"m.room.create", "m.room.join_rules", "m.room.name", "m.room.avatar",
+	"m.room.canonical_alias", "m.room.encryption", "m.room.topic"}
 
 // strippedState is the room preview shown with an invite.
 func (s *Server) strippedState(roomID, uid string) []any {
@@ -448,8 +524,7 @@ func (s *Server) strippedState(roomID, uid string) []any {
 		}
 		return out
 	}
-	for _, t := range []string{"m.room.create", "m.room.join_rules", "m.room.name", "m.room.avatar",
-		"m.room.canonical_alias", "m.room.encryption", "m.room.topic"} {
+	for _, t := range previewState {
 		if e, _ := getStateEvent(s.db, roomID, t, ""); e != nil {
 			out = append(out, map[string]any{"type": e.Type, "state_key": "", "content": e.Content, "sender": e.Sender})
 		}

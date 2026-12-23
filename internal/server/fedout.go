@@ -27,6 +27,7 @@ const (
 	sendJoinLimit  = 32 << 20 // a send_join answer carries the whole room state
 	maxJoinEvents  = 20000    // rooms bigger than this are too heavy for a small server
 	fedSendTimeout = 60 * time.Second
+	fedParallel    = 32 // destinations sent to at once
 )
 
 type fedOut struct {
@@ -34,6 +35,8 @@ type fedOut struct {
 	mu      sync.Mutex
 	edus    map[string][]map[string]any // destination -> queued EDUs
 	running map[string]bool
+	again   map[string]bool // kicked while running
+	sem     chan struct{}   // limits parallel transactions
 }
 
 func (s *Server) kickSender() {
@@ -47,7 +50,8 @@ func (s *Server) kickSender() {
 }
 
 func (s *Server) startSender() {
-	s.fedOut = &fedOut{kick: make(chan struct{}, 1), edus: map[string][]map[string]any{}, running: map[string]bool{}}
+	s.fedOut = &fedOut{kick: make(chan struct{}, 1), edus: map[string][]map[string]any{}, running: map[string]bool{},
+		again: map[string]bool{}, sem: make(chan struct{}, fedParallel)}
 	go func() {
 		tick := time.NewTicker(30 * time.Second)
 		defer tick.Stop()
@@ -146,33 +150,36 @@ func (s *Server) destinations() []string {
 	return out
 }
 
+// sendPending starts a sender for each destination and doesn't wait: a server
+// that hangs must not hold up the others.
 func (s *Server) sendPending() {
-	sem := make(chan struct{}, 8)
-	var wg sync.WaitGroup
 	for _, d := range s.destinations() {
 		s.fedOut.mu.Lock()
-		busy := s.fedOut.running[d]
-		if !busy {
-			s.fedOut.running[d] = true
-		}
-		s.fedOut.mu.Unlock()
-		if busy {
+		if s.fedOut.running[d] {
+			s.fedOut.again[d] = true // it may have looked before this was committed
+			s.fedOut.mu.Unlock()
 			continue
 		}
-		wg.Add(1)
-		sem <- struct{}{}
+		s.fedOut.running[d] = true
+		s.fedOut.mu.Unlock()
 		go func(d string) {
-			defer func() {
+			s.fedOut.sem <- struct{}{}
+			defer func() { <-s.fedOut.sem }()
+			for {
+				s.sendTo(d)
 				s.fedOut.mu.Lock()
-				delete(s.fedOut.running, d)
+				again := s.fedOut.again[d]
+				delete(s.fedOut.again, d)
+				if !again {
+					delete(s.fedOut.running, d)
+				}
 				s.fedOut.mu.Unlock()
-				<-sem
-				wg.Done()
-			}()
-			s.sendTo(d)
+				if !again {
+					return
+				}
+			}
 		}(d)
 	}
-	wg.Wait()
 }
 
 // destState reads (creating) a destination's cursor and backoff.
@@ -192,33 +199,119 @@ func (s *Server) destState(dest string) (last, retryAt, backoff int64) {
 	return last, 0, 0
 }
 
-// pendingFor lists PDUs owed to dest after stream position `after`.
+// pendingFor lists PDUs owed to dest after stream position `after`: events of
+// rooms it is in, membership events of its users, and what happened in a room
+// before its last user left. Without the latter it couldn't place the event
+// that removed them, nor ask us for the gap, as it is no longer in the room.
 func (s *Server) pendingFor(dest string, after int64) ([]int64, []json.RawMessage, error) {
-	rows, err := s.db.Query(`SELECT e.stream, e.pdu FROM events e JOIN rooms r ON r.room_id = e.room_id AND r.federated = 1
-		WHERE e.stream > ? AND e.hidden = 0 AND e.pdu IS NOT NULL
-		AND substr(e.sender, -length(?) - 1) != ':' || ?
-		AND (substr(e.sender, -length(?) - 1) = ':' || ? OR e.relay = 1)
-		AND (EXISTS (SELECT 1 FROM memberships m WHERE m.room_id = e.room_id AND m.membership = 'join'
-				AND substr(m.user_id, -length(?) - 1) = ':' || ?)
-			OR (e.type = 'm.room.member' AND substr(e.state_key, -length(?) - 1) = ':' || ?))
-		ORDER BY e.stream LIMIT ?`,
-		after, dest, dest, s.cfg.ServerName, s.cfg.ServerName, dest, dest, dest, dest, fedTxnPDUs)
+	leftRooms, err := s.roomsLeftBy(dest, after)
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rows.Close()
-	var streams []int64
-	var pdus []json.RawMessage
-	for rows.Next() {
-		var st int64
-		var pdu string
-		if err := rows.Scan(&st, &pdu); err != nil {
+	left, _ := json.Marshal(leftRooms)
+	for {
+		rows, err := s.db.Query(`SELECT e.stream, e.pdu, e.state_group,
+				EXISTS (SELECT 1 FROM memberships m WHERE m.room_id = e.room_id AND m.membership = 'join'
+					AND substr(m.user_id, -length(?1) - 1) = ':' || ?1)
+				OR (e.type = 'm.room.member' AND e.state_key IS NOT NULL AND substr(e.state_key, -length(?1) - 1) = ':' || ?1) AS owed
+			FROM events e JOIN rooms r ON r.room_id = e.room_id AND r.federated = 1
+			WHERE e.stream > ?2 AND e.hidden = 0 AND e.pdu IS NOT NULL
+			AND substr(e.sender, -length(?1) - 1) != ':' || ?1
+			AND (substr(e.sender, -length(?3) - 1) = ':' || ?3 OR e.relay = 1)
+			AND (owed OR e.room_id IN (SELECT value FROM json_each(?4)))
+			ORDER BY e.stream LIMIT ?5`, dest, after, s.cfg.ServerName, string(left), fedTxnPDUs)
+		if err != nil {
 			return nil, nil, err
 		}
-		streams = append(streams, st)
-		pdus = append(pdus, json.RawMessage(pdu))
+		type row struct {
+			stream int64
+			pdu    string
+			group  sql.NullInt64
+			owed   bool
+		}
+		var found []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.stream, &r.pdu, &r.group, &r.owed); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			found = append(found, r)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		var streams []int64
+		var pdus []json.RawMessage
+		inRoom := map[int64]bool{} // state group -> dest had a user in the room
+		for _, r := range found {
+			after = r.stream
+			if !r.owed {
+				if !r.group.Valid {
+					continue
+				}
+				in, known := inRoom[r.group.Int64]
+				if !known {
+					if in, err = joinedInGroup(s.db, r.group.Int64, dest); err != nil {
+						return nil, nil, err
+					}
+					inRoom[r.group.Int64] = in
+				}
+				if !in {
+					continue // before they joined or after they left: not theirs to see
+				}
+			}
+			streams = append(streams, r.stream)
+			pdus = append(pdus, json.RawMessage(r.pdu))
+		}
+		if len(pdus) > 0 || len(found) < fedTxnPDUs {
+			return streams, pdus, nil
+		}
 	}
-	return streams, pdus, rows.Err()
+}
+
+// roomsLeftBy lists rooms a user of dest left, or was removed from, after
+// stream position `after`.
+func (s *Server) roomsLeftBy(dest string, after int64) ([]string, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT room_id FROM events WHERE stream > ? AND hidden = 0
+		AND +type = 'm.room.member' AND substr(state_key, -length(?) - 1) = ':' || ?
+		AND json_extract(content, '$.membership') IN ('leave', 'ban')`, after, dest, dest)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var r string
+		if err := rows.Scan(&r); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// joinedInGroup: server has a joined user in that state.
+func joinedInGroup(q querier, group int64, server string) (bool, error) {
+	state, err := loadStateGroup(q, group)
+	if err != nil {
+		return false, err
+	}
+	for k, id := range state {
+		if k.typ != "m.room.member" || domainOf(k.key) != server {
+			continue
+		}
+		e, err := getEvent(q, id)
+		if err != nil {
+			return false, err
+		}
+		if e != nil && membershipOf(e) == "join" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (s *Server) sendTo(dest string) {
@@ -307,6 +400,13 @@ func (s *Server) joinRemote(ctx context.Context, uid, roomID string, servers []s
 	if !s.cfg.Federation {
 		return errForbidden("federation is disabled on this server")
 	}
+	if _, known := getRoomInfo(s.db, roomID); known {
+		if err := s.authorizeBase(s.db, roomID); err != nil {
+			return err
+		}
+		// those that were in it when we last were: v12 room IDs name no server
+		servers = append(servers, s.roomServers(s.db, roomID)...)
+	}
 	seen := map[string]bool{s.cfg.ServerName: true}
 	var cands []string
 	for _, sv := range append(append([]string(nil), servers...), domainOf(roomID)) {
@@ -343,7 +443,7 @@ func (s *Server) joinVia(ctx context.Context, uid, roomID, server string) error 
 		RoomVersion string         `json:"room_version"`
 		Event       map[string]any `json:"event"`
 	}
-	uri := "/_matrix/federation/v1/make_join/" + pathEscape(roomID) + "/" + pathEscape(uid) + "?ver=10&ver=11"
+	uri := "/_matrix/federation/v1/make_join/" + pathEscape(roomID) + "/" + pathEscape(uid) + "?ver=" + strings.Join(supportedRoomVersions, "&ver=")
 	if err := s.fedRequest(ctx, "GET", server, uri, nil, &tmpl); err != nil {
 		return err
 	}
@@ -577,7 +677,7 @@ func (s *Server) inviteRemote(ctx context.Context, sess *Session, roomID, target
 		Event json.RawMessage `json:"event"`
 	}
 	body := map[string]any{"room_version": ri.version, "event": json.RawMessage(pduJSON),
-		"invite_room_state": s.strippedState(roomID, target)}
+		"invite_room_state": s.inviteState(roomID, sess.UserID)}
 	uri := "/_matrix/federation/v2/invite/" + pathEscape(roomID) + "/" + pathEscape(ev.EventID)
 	if err := s.fedRequest(ctx, "PUT", domainOf(target), uri, body, &invite); err != nil {
 		var fe *fedError
@@ -609,8 +709,26 @@ func (s *Server) inviteRemote(ctx context.Context, sess *Session, roomID, target
 	return err
 }
 
+// inviteState is the room preview for another server: whole PDUs, so that it
+// can check them (MSC4311).
+func (s *Server) inviteState(roomID, inviter string) []json.RawMessage {
+	out := []json.RawMessage{}
+	add := func(typ, key string) {
+		if e, _ := getStateEvent(s.db, roomID, typ, key); e != nil {
+			if p, _ := loadPDU(s.db, e.EventID); p != nil {
+				out = append(out, json.RawMessage(p.pdu))
+			}
+		}
+	}
+	for _, t := range previewState {
+		add(t, "")
+	}
+	add("m.room.member", inviter)
+	return out
+}
+
 // authorizeBase: the room exists and isn't shut down.
-func (s *Server) authorizeBase(tx *sql.Tx, roomID string) error {
+func (s *Server) authorizeBase(tx querier, roomID string) error {
 	var blocked int
 	if tx.QueryRow("SELECT blocked FROM rooms WHERE room_id = ?", roomID).Scan(&blocked) != nil {
 		return errNotFound("room not found")

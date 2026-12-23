@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,8 @@ const (
 	botLocalpart  = "renka"
 	adminPrefix   = "!admin"
 	maxReplyBytes = 30000
+	// local only, and its power levels give the bot a level, which v12 forbids
+	adminRoomVersion = "10"
 )
 
 func (s *Server) botID() string { return "@" + botLocalpart + ":" + s.cfg.ServerName }
@@ -222,11 +225,14 @@ func cmdUsersCreate(s *Server, actor string, args []string) (string, error) {
 	return fmt.Sprintf("created %s\npassword: %s\n%s", uid, pw, passwordNote(actor)), nil
 }
 
+// redactNote ends a reply that carries a password; redactPasswords finds it by this.
+const redactNote = "This message will be redacted in 10 minutes."
+
 func passwordNote(actor string) string {
 	if actor == "cli" {
 		return "Ask them to change it after logging in."
 	}
-	return "Ask them to change it after logging in. This message will be redacted in 10 minutes."
+	return "Ask them to change it after logging in. " + redactNote
 }
 
 func cmdUsersResetPassword(s *Server, actor string, args []string) (string, error) {
@@ -238,10 +244,15 @@ func cmdUsersResetPassword(s *Server, actor string, args []string) (string, erro
 		return "", errors.New("the bot has no password")
 	}
 	pw := newPassword()
+	hash := hashPassword(pw) // slow on purpose: not under the write lock
 	n := 0
 	err = s.write(func(tx *sql.Tx) error {
-		if _, err := tx.Exec("UPDATE users SET password_hash = ? WHERE user_id = ? AND deactivated = 0", hashPassword(pw), uid); err != nil {
+		res, err := tx.Exec("UPDATE users SET password_hash = ? WHERE user_id = ? AND deactivated = 0", hash, uid)
+		if err != nil {
 			return err
+		}
+		if c, _ := res.RowsAffected(); c == 0 {
+			return fmt.Errorf("%s is deactivated", uid)
 		}
 		tx.QueryRow("SELECT COUNT(*) FROM devices WHERE user_id = ?", uid).Scan(&n)
 		return s.deleteAllDevices(tx, uid, "")
@@ -287,12 +298,20 @@ func cmdUsersDeactivate(s *Server, actor string, args []string) (string, error) 
 // deactivateUser locks an account for good.
 func (s *Server) deactivateUser(uid string) (int, error) {
 	left := 0
+	var invites []string // from other servers, to rooms we aren't in: declined over federation
 	err := s.write(func(tx *sql.Tx) error {
 		rooms, err := userRooms(tx, uid, "'join', 'invite'")
 		if err != nil {
 			return err
 		}
 		for _, room := range rooms {
+			if m, _ := getMembership(tx, room, uid); m == "invite" {
+				var x int
+				if tx.QueryRow("SELECT 1 FROM remote_invites WHERE room_id = ? AND user_id = ?", room, uid).Scan(&x) == nil {
+					invites = append(invites, room)
+					continue
+				}
+			}
 			ev := s.newEvent(room, uid, "m.room.member", sp(uid), map[string]any{"membership": "leave", "reason": "account deactivated"})
 			if err := s.storeEvent(tx, ev); err != nil {
 				return err
@@ -310,7 +329,21 @@ func (s *Server) deactivateUser(uid string) (int, error) {
 		}
 		return nil
 	})
-	return left, err
+	if err != nil {
+		return 0, err
+	}
+	// The account is locked by now. Servers that don't answer in time aren't
+	// told; the invite goes away here either way.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for _, room := range invites {
+		if err := s.rejectRemoteInvite(ctx, uid, room); err != nil {
+			log.Printf("deactivating %s: declining the invite to %s: %v", uid, room, err)
+			continue
+		}
+		left++
+	}
+	return left, nil
 }
 
 func userRooms(q querier, uid, memberships string) ([]string, error) {
@@ -436,7 +469,7 @@ func cmdRoomsShutdown(s *Server, _ string, args []string) (string, error) {
 	if room == s.adminRoom() {
 		return "", errors.New("that's the admin room")
 	}
-	left := 0
+	left, remote := 0, 0
 	err = s.write(func(tx *sql.Tx) error {
 		if _, err := tx.Exec("UPDATE rooms SET blocked = 1, published = 0 WHERE room_id = ?", room); err != nil {
 			return err
@@ -457,6 +490,10 @@ func cmdRoomsShutdown(s *Server, _ string, args []string) (string, error) {
 		}
 		rows.Close()
 		for _, u := range members {
+			if !s.isLocal(u) {
+				remote++ // only their own server can make them leave
+				continue
+			}
 			ev := s.newEvent(room, u, "m.room.member", sp(u), map[string]any{"membership": "leave", "reason": "room shut down by the server admin"})
 			if err := s.storeEvent(tx, ev); err != nil {
 				return err
@@ -465,7 +502,11 @@ func cmdRoomsShutdown(s *Server, _ string, args []string) (string, error) {
 		}
 		return nil
 	})
-	return fmt.Sprintf("%s shut down: %d member(s) removed, aliases deleted, no one can join again", room, left), err
+	out := fmt.Sprintf("%s shut down: %d member(s) removed, aliases deleted, no one can join again", room, left)
+	if remote > 0 {
+		out += fmt.Sprintf("\n%d member(s) on other servers may keep using the room there", remote)
+	}
+	return out, err
 }
 
 // ---- media ----
@@ -551,7 +592,8 @@ func cmdServerStats(s *Server, _ string, _ []string) (string, error) {
 // ---- unix socket for `renka admin` ----
 
 type adminRequest struct {
-	Args []string `json:"args"`
+	Args       []string `json:"args"`
+	SyncAdmins bool     `json:"sync_admins,omitempty"` // no command: invite new admins to the admin room
 }
 type adminResponse struct {
 	Output string `json:"output,omitempty"`
@@ -602,12 +644,32 @@ func (s *Server) serveAdminConn(conn net.Conn) {
 		enc.Encode(adminResponse{Error: "bad request"})
 		return
 	}
+	if req.SyncAdmins {
+		s.syncAdminRoom()
+		enc.Encode(adminResponse{})
+		return
+	}
 	out, err := s.runAdmin("cli", req.Args)
 	resp := adminResponse{Output: out}
 	if err != nil {
 		resp.Error = err.Error()
 	}
 	enc.Encode(resp)
+}
+
+// notifyNewAdmin has a running server invite an admin made by `renka adduser`,
+// which is a separate process. A server that isn't running does it on start.
+func notifyNewAdmin(cfg *Config) {
+	conn, err := net.DialTimeout("unix", adminSocketPath(cfg), 5*time.Second)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if json.NewEncoder(conn).Encode(adminRequest{SyncAdmins: true}) == nil {
+		var resp adminResponse
+		json.NewDecoder(conn).Decode(&resp) // wait until it's done
+	}
 }
 
 // cmdAdmin is `renka admin [-config f] COMMAND...`.
@@ -667,7 +729,7 @@ func (s *Server) ensureAdminRoom() error {
 		room = "!" + randString(18) + ":" + s.cfg.ServerName
 		err := s.write(func(tx *sql.Tx) error {
 			if _, err := tx.Exec("INSERT INTO rooms (room_id, version, creator, published, created_ts) VALUES (?,?,?,0,?)",
-				room, defaultRoomVersion, bot, nowMS()); err != nil {
+				room, adminRoomVersion, bot, nowMS()); err != nil {
 				return err
 			}
 			store := func(typ string, content any) error {
@@ -677,7 +739,7 @@ func (s *Server) ensureAdminRoom() error {
 				typ     string
 				content any
 			}{
-				{"m.room.create", map[string]any{"creator": bot, "room_version": defaultRoomVersion, "m.federate": false}},
+				{"m.room.create", map[string]any{"creator": bot, "room_version": adminRoomVersion, "m.federate": false}},
 			}
 			for _, st := range steps {
 				if err := store(st.typ, st.content); err != nil {
@@ -714,7 +776,7 @@ func (s *Server) ensureAdminRoom() error {
 	}
 	s.adminRoomID.Store(room)
 	s.syncAdminRoom()
-	return nil
+	return s.redactPasswords()
 }
 
 // syncAdminRoom invites current admins and removes anyone who isn't one.
@@ -847,9 +909,26 @@ func (s *Server) handleAdminMessage(ev *Event) {
 		return
 	}
 	// A reply carrying a password shouldn't stay in the room history.
-	if strings.Contains(out, "password") && strings.Contains(out, "redacted in 10 minutes") {
+	if strings.HasSuffix(out, redactNote) {
 		time.AfterFunc(s.passwordRedactDelay, func() { s.redactBotMessage(replyEv) })
 	}
+}
+
+// redactPasswords takes up the redactions a restart interrupted: replies with
+// a password go when their time is up, or now if it already is.
+func (s *Server) redactPasswords() error {
+	evs, err := queryEvents(s.db, "SELECT "+evCols+` FROM events WHERE room_id = ? AND sender = ?
+		AND type = 'm.room.message' AND redacted_because IS NULL`, s.adminRoom(), s.botID())
+	if err != nil {
+		return err
+	}
+	for _, ev := range evs {
+		if body, _ := contentOf(ev)["body"].(string); strings.HasSuffix(body, redactNote) {
+			left := s.passwordRedactDelay - time.Since(time.UnixMilli(ev.OriginTS))
+			time.AfterFunc(min(left, s.passwordRedactDelay), func() { s.redactBotMessage(ev) })
+		}
+	}
+	return nil
 }
 
 func (s *Server) redactBotMessage(ev *Event) {
